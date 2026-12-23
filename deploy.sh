@@ -25,6 +25,8 @@ else
 fi
 
 cd "${INSTALL_DIR}"
+INSTALL_DIR="$(pwd -P)"
+VENV_DIR="${INSTALL_DIR}/.venv"
 
 if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
     echo "ERROR: Python 3.11+ is required (found $(python3 --version 2>&1))"
@@ -63,9 +65,53 @@ if ! id -u subs-bot >/dev/null 2>&1; then
 fi
 DATA_DIR_VALUE="$(_env_get DATA_DIR 2>/dev/null || true)"
 DATA_DIR_VALUE="${DATA_DIR_VALUE:-${INSTALL_DIR}/data}"
+DB_PATH_VALUE="$(_env_get DB_PATH 2>/dev/null || true)"
+DB_PATH_VALUE="${DB_PATH_VALUE:-${DATA_DIR_VALUE}/subs.db}"
+DATA_DIR_VALUE="$(realpath -m -- "${DATA_DIR_VALUE}")"
+DB_PATH_VALUE="$(realpath -m -- "${DB_PATH_VALUE}")"
+DB_PARENT_VALUE="$(dirname -- "${DB_PATH_VALUE}")"
+case "${DATA_DIR_VALUE}" in
+    "${INSTALL_DIR}/data"|"${INSTALL_DIR}/data/"*) ;;
+    *)
+        echo "ERROR: DATA_DIR must be the dedicated ${INSTALL_DIR}/data directory or a child"
+        exit 1
+        ;;
+esac
+if [ "${DB_PATH_VALUE}" = / ] || [ "${DB_PARENT_VALUE}" = / ] || [ -d "${DB_PATH_VALUE}" ]; then
+    echo "ERROR: DB_PATH must name a database file below the filesystem root"
+    exit 1
+fi
+case "${DB_PATH_VALUE}" in
+    /home/*|/root/*|/tmp/*|/var/tmp/*|/run/*)
+        echo "ERROR: DB_PATH must be persistent and visible to the systemd service"
+        exit 1
+        ;;
+esac
 install -d -m 700 -o subs-bot -g subs-bot "${DATA_DIR_VALUE}"
-chown -R subs-bot:subs-bot "${DATA_DIR_VALUE}"
+# Never recursively chown configurable paths. Only take ownership of the configured DB file
+# when it is inside the dedicated service data directory.
 chown root:subs-bot "${INSTALL_DIR}/.env"
+case "${DB_PATH_VALUE}" in
+    "${DATA_DIR_VALUE}/"*)
+        if [ -e "${DB_PATH_VALUE}" ]; then
+            chown subs-bot:subs-bot "${DB_PATH_VALUE}"
+            chmod 600 "${DB_PATH_VALUE}"
+        fi
+        install -d -m 700 -o subs-bot -g subs-bot "${DB_PARENT_VALUE}"
+        ;;
+    *)
+        # An external DB directory must already be provisioned for this account;
+        # never chown or chmod a path supplied through .env.
+        if [ ! -d "${DB_PARENT_VALUE}" ] || ! runuser -u subs-bot -- test -w "${DB_PARENT_VALUE}"; then
+            echo "ERROR: external DB_PATH parent must exist and be writable by subs-bot: ${DB_PARENT_VALUE}"
+            exit 1
+        fi
+        if [ -e "${DB_PATH_VALUE}" ] && ! runuser -u subs-bot -- test -w "${DB_PATH_VALUE}"; then
+            echo "ERROR: existing external DB_PATH must be writable by subs-bot: ${DB_PATH_VALUE}"
+            exit 1
+        fi
+        ;;
+esac
 
 BOT_TOKEN_VALUE="$(_env_get BOT_TOKEN)"
 if [ -z "${BOT_TOKEN_VALUE}" ]; then
@@ -79,7 +125,7 @@ sed -i \
     -e "s#WorkingDirectory=.*#WorkingDirectory=${INSTALL_DIR}#" \
     -e "s#EnvironmentFile=.*#EnvironmentFile=${INSTALL_DIR}/.env#" \
     -e "s#ExecStart=.*#ExecStart=${VENV_DIR}/bin/python ${INSTALL_DIR}/bot.py#" \
-    -e "s#ReadWritePaths=.*#ReadWritePaths=${DATA_DIR_VALUE}#" \
+    -e "s#ReadWritePaths=.*#ReadWritePaths=${DATA_DIR_VALUE} ${DB_PARENT_VALUE}#" \
     /etc/systemd/system/subs-bot.service
 
 systemctl daemon-reload

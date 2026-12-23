@@ -13,7 +13,8 @@ RestartSec=3
 # bot.py 捕获 SIGTERM 后会关闭轮询、HTTP 服务、数据库与会话；给足收尾时间
 KillSignal=SIGTERM
 TimeoutStopSec=20
-# ProtectSystem=strict 下代码目录只读，禁止写 __pycache__；日志不缓冲，journal 实时可见
+# deploy.sh appends the external DB directory to ReadWritePaths when DB_PATH is configured outside data/.
+# ProtectSystem=strict keeps code read-only; disable bytecode and keep logs visible in journal.
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 User=subs-bot
