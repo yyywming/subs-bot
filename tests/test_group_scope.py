@@ -638,27 +638,32 @@ async def main() -> None:
     check("投递内容是这个用户的订阅", "DeliverMe" in mismatch_body, mismatch_body[:180])
     B.refresh_sub = original_refresh
 
-    print("=== 11. 私密分享领取仍记操作者并私聊送达 ===")
-    code = await B.store.create_share(ACTOR, "甲", "secret-group-claim", max_views=2)
+    print("=== 11. 按钮与群命令不核销，进入私聊后才领取 ===")
+    content = "secret-group-claim"
+    code = await B.store.create_share(ACTOR, "甲", content)
     claim = Update(user_b, group, data=f"share:c:{code}")
     bot.sent.clear()
     await B.on_callback(claim, ctx_b)
-    dm = [item for item in bot.sent if item[0] == "message"]
-    check("领取内容私聊给领取人", any(item[1] == MEMBER and "secret-group-claim" in item[2] for item in dm), str(dm))
-    check("领取内容不发到群 id", all(item[1] != GROUP for item in dm))
+    check("群按钮不投递内容", not bot.sent and not claim.effective_message.edits)
+    claim_ctx = Ctx(data_b, args=[f"claim_{code}"], bot=bot)
+    for room, command in ((group, "/start"), (super_chat, "/menu")):
+        start = Update(user_b, room, f"{command} claim_{code}")
+        await B.cmd_start(start, claim_ctx)
+        replies = "\n".join(msg.text for msg in start.effective_message.replies)
+        check(f"群内 {command} 只提示私聊", "私聊" in replies and content not in replies and code not in replies)
+    check("群内操作不消耗份数", (await B.store.get_share(code))["claimed_count"] == 0)
+    async with B.store.connection() as db:
+        cur = await db.execute("SELECT 1 FROM share_claims WHERE share_code=?", (code,))
+        check("群内操作不留下领取记录", await cur.fetchone() is None)
+
+    start = Update(user_b, member_private)
+    await B.cmd_start(start, claim_ctx)
+    check("同一码可在私聊领取", content in reply_text(start))
+    check("私聊领取后扣一份", (await B.store.get_share(code))["claimed_count"] == 1)
     async with B.store.connection() as db:
         cur = await db.execute("SELECT user_id FROM share_claims WHERE share_code=?", (code,))
         claim_row = await cur.fetchone()
     check("领取记录是用户 id", claim_row is not None and int(claim_row["user_id"]) == MEMBER)
-
-    start_code = await B.store.create_share(ACTOR, "甲", "secret-start-claim")
-    start = Update(user_b, group)
-    await B.cmd_start(start, Ctx(data_b, args=[f"claim_{start_code}"], bot=bot))
-    check("start 领取回执在当前消息里", "secret-start-claim" in reply_text(start))
-    async with B.store.connection() as db:
-        cur = await db.execute("SELECT user_id FROM share_claims WHERE share_code=?", (start_code,))
-        start_row = await cur.fetchone()
-    check("start 领取也不记成群 id", start_row is not None and int(start_row["user_id"]) == MEMBER)
 
     print("=== 12. 群里上传的节点文件成为个人订阅 ===")
     vless = "vless://11111111-1111-1111-1111-111111111111@example.invalid:443#\u4e2d\u6587\u8282\u70b9\n"

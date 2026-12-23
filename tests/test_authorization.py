@@ -85,15 +85,9 @@ class _Ctx:
         self.args = args
 
 
-def test_id_and_admin_resolution() -> None:
-    print("=== 解析与管理员来源 ===")
-    allowed = {1, 2}
-    admins = config.resolve_admin_ids(allowed, None)
-    admins.add(9)
-    check("未设置 ADMIN 时复制白名单且不别名", allowed == {1, 2} and 9 not in allowed)
-    check("显式空 ADMIN 不是白名单", config.resolve_admin_ids({1, 2}, "") == set())
-    check("显式 ADMIN 可以只是白名单的子集", config.resolve_admin_ids({1, 2}, "1") == {1})
-    check("超 int64 的环境 ID 被丢掉", config.resolve_admin_ids({1}, f"1,{_TG_MAX + 1}") == {1})
+def test_id_parsing() -> None:
+    print("=== 用户 ID 解析 ===")
+    check("超 int64 的环境 ID 被丢掉", config.parse_user_id_set(f"1,{_TG_MAX + 1}") == {1})
     check("int64 上界可解析", config.parse_tg_user_id(str(_TG_MAX)) == _TG_MAX)
     check("int64 上界之外不可解析", config.parse_tg_user_id(str(_TG_MAX + 1)) is None)
     check("0、前导 0、符号和空串都不可解析", (
@@ -148,6 +142,11 @@ async def test_revoke_survives_reopen() -> None:
 
 async def test_nonadmin_cannot_manage() -> None:
     print("=== 非管理员不能授权或撤销 ===")
+    await _reset({1, 2}, set())
+    await bot.cmd_auth(_Update(1), _Ctx(["add", "3"]))
+    await bot.cmd_auth(_Update(1), _Ctx(["remove", "2"]))
+    check("未配置管理员时白名单只能使用 Bot", await bot.allowed(2) and not await bot.allowed(3))
+    check("管理关闭时白名单不能写授权", await bot.store.list_auth_overrides() == [])
     await _reset({1, 2}, {1})
     check("白名单里的非管理员可以使用", await bot.allowed(2) is True)
     check("非管理员不在管理员集合", 2 not in config.ADMIN_USER_IDS)
@@ -257,7 +256,7 @@ async def test_deny_quiet_and_callback() -> None:
 
 
 async def main() -> None:
-    test_id_and_admin_resolution()
+    test_id_parsing()
     await test_init_does_not_seed()
     await test_revoke_survives_reopen()
     await test_nonadmin_cannot_manage()

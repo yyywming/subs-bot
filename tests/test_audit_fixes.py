@@ -6,13 +6,15 @@
 2. db：重置 Token 只吊销精确匹配的短链（LIKE 的 ``_`` 通配符误删）；
 3. bot：UTF-16 截断、非 ASCII 数字、CopyTextButton 长度、短链目标换行、内联未授权按钮、
    群聊他人菜单按钮、消息 4096 字符预算、排序后编号稳定、后台巡检不覆盖手动名称、
-   分享领取弹窗长度、临期列表翻页、巡检提醒分片、ChosenInlineResult 归属校验、/s/ 非法目标。
+   分享私聊领取、临期列表翻页、巡检提醒分片、ChosenInlineResult 归属校验、/s/ 非法目标。
 """
 from __future__ import annotations
 
 import base64
 import json
 import os
+import runpy
+import shutil
 import sys
 import tempfile
 import time
@@ -130,6 +132,37 @@ class ConvertFixTests(unittest.TestCase):
         inf = parse_subscription_headers({"subscription-userinfo": "upload=0; download=inf; total=10"})
         self.assertIsNone(inf["traffic_total"])
         self.assertEqual(format_expire(10**15), "未知")
+
+
+class ConfigTests(unittest.TestCase):
+    def load_config(self, **env: str) -> dict:
+        # 隔离项目目录下的 .env，尤其是“未设置”和“显式空值”两种情况。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = shutil.copy(ROOT / "config.py", tmp)
+            with patch.dict(os.environ, {"BOT_TOKEN": "0:TEST", **env}, clear=True):
+                return runpy.run_path(path)
+
+    def test_only_explicit_admins_can_manage(self) -> None:
+        for env, expected in (({}, set()), ({"ADMIN_USER_IDS": ""}, set()), ({"ADMIN_USER_IDS": "2,3"}, {2, 3})):
+            with self.subTest(env=env):
+                cfg = self.load_config(ALLOWED_USER_IDS="1,2", **env)
+                self.assertEqual(cfg["ADMIN_USER_IDS"], expected)
+                self.assertEqual(cfg["ALLOWED_USER_IDS"], {1, 2})
+
+    def test_plain_http_listener_is_always_local(self) -> None:
+        for host in ("", "0.0.0.0", "::", "192.168.1.10", "example.com"):
+            with self.subTest(host=host), self.assertRaisesRegex(SystemExit, "HTTP_HOST"):
+                self.load_config(HTTP_HOST=host, PUBLIC_BASE_URL="https://subs.example.com")
+
+    def test_public_links_require_https_outside_loopback(self) -> None:
+        for base in ("http://subs.example.com", "http://[::]", "http://localhost.example.com", "http://user@localhost", "https://", "//subs.example.com"):
+            with self.subTest(base=base), self.assertRaisesRegex(SystemExit, "PUBLIC_BASE_URL"):
+                self.load_config(PUBLIC_BASE_URL=base)
+        for host, base in (("127.0.0.1", "https://subs.example.com/prefix"), ("localhost", "http://localhost:8787"), ("::1", "http://[::1]:8787")):
+            with self.subTest(host=host, base=base):
+                cfg = self.load_config(HTTP_HOST=host, PUBLIC_BASE_URL=base + "/")
+                self.assertEqual(cfg["PUBLIC_BASE_URL"], base)
+                self.assertEqual(cfg["HTTP_HOST"], "127.0.0.1" if host == "localhost" else host)
 
 
 class BotHelperTests(unittest.TestCase):
@@ -305,14 +338,19 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await B.store.get_sub_meta(1, int(custom["id"])))["name"], "我的机场")
         self.assertEqual((await B.store.get_sub_meta(1, int(host_named["id"])))["name"], "Provider Title")
 
-    async def test_share_claim_alert_is_utf16_bounded_and_binds_inline_id(self) -> None:
-        code = await B.store.create_share(5, "Sender", "🎁" * 150, max_views=2)
-        upd, _edits, answers = self._cb(f"share:c:{code}", uid=9)
+    async def test_inline_share_redirects_without_claiming_and_binds_inline_id(self) -> None:
+        code = await B.store.create_share(5, "Sender", "private content", max_views=2)
+        upd, edits, answers = self._cb(f"share:c:{code}", uid=9)
+        upd.effective_chat = None
         upd.callback_query.inline_message_id = "IMID-1"
         ctx = NS(user_data={}, args=[], bot=NS(username="subsbot", send_message=AsyncMock()))
         await B.on_callback(upd, ctx)
-        self.assertLessEqual(B._utf16_len(answers[-1][0]), 200)
-        self.assertEqual((await B.store.get_share(code))["inline_message_id"], "IMID-1")
+        self.assertEqual(answers, [(None, {"url": f"https://t.me/subsbot?start=claim_{code}"})])
+        self.assertEqual(edits, [])
+        ctx.bot.send_message.assert_not_awaited()
+        share = await B.store.get_share(code)
+        self.assertEqual(share["inline_message_id"], "IMID-1")
+        self.assertEqual(share["claimed_count"], 0)
 
     async def test_chosen_inline_result_only_binds_for_sender(self) -> None:
         code = await B.store.create_share(5, "Sender", "secret")

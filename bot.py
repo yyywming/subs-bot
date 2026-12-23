@@ -8,6 +8,7 @@ import logging
 import re
 import signal
 import time
+import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -62,6 +63,7 @@ from config import (
     parse_tg_user_id,
 )
 from convert import (
+    SubscriptionParseError,
     apply_path_maps,
     close_session,
     decode_subscription_bytes,
@@ -107,6 +109,26 @@ store = Store()
 
 CURRENT_BOT_USERNAME = str(BOT_USERNAME or "").lstrip("@")
 
+# 同一订阅的网络刷新必须按启动顺序提交，避免较旧响应覆盖较新缓存。
+# 锁按事件循环隔离：测试/重连会创建新循环，旧循环绑定的 Lock 不能复用。
+_REFRESH_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[int, int], asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _refresh_lock(user_id: int, sub_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _REFRESH_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _REFRESH_LOCKS[loop] = locks
+    key = (int(user_id), int(sub_id))
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
+
 
 def get_bot_username(bot: Any = None) -> str:
     global CURRENT_BOT_USERNAME
@@ -129,7 +151,7 @@ def _unique(values: list[str]) -> list[str]:
 
 # Telegram 硬限制
 TG_MESSAGE_LIMIT = 4096
-TG_CALLBACK_ALERT_LIMIT = 200
+MAX_SHORTLINK_RESPONSE_BYTES = 64 * 1024
 TG_COPY_TEXT_LIMIT = 256
 # 正文预算：给标题/按钮说明等固定文案留出余量
 TG_SAFE_BODY = 3800
@@ -338,8 +360,7 @@ _AUTH_USAGE = (
 
 _AUTH_DISABLED = (
     "授权管理未启用：当前没有配置管理员，也不会把第一个使用者自动升为管理员。\n"
-    "请在服务器 .env 设置 ADMIN_USER_IDS 后重启。"
-    "未设置该变量时，管理员等于 ALLOWED_USER_IDS。"
+    "请在服务器 .env 中显式设置 ADMIN_USER_IDS 后重启。白名单只授予使用权限。"
 )
 
 
@@ -442,10 +463,7 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(f"已授权 {target}。该用户可以使用 Bot，但不能管理授权。")
         return
     if target in admin_ids:
-        await message.reply_text(
-            "不能通过 Bot 撤销管理员。请修改服务器上的 ADMIN_USER_IDS"
-            "（未单独配置时等同 ALLOWED_USER_IDS）后重启。"
-        )
+        await message.reply_text("不能通过 Bot 撤销管理员。请修改服务器上的 ADMIN_USER_IDS 后重启。")
         return
     await store.set_auth_override(target, False)
     await message.reply_text(f"已取消 {target} 的授权。重启后仍然有效，不会被环境白名单重新加回。")
@@ -453,6 +471,23 @@ async def cmd_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def sub_token_url(token: str, kind: str = "clash") -> str:
     return f"{PUBLIC_BASE_URL}/sub/{token}/{kind}"
+
+
+async def _read_shortlink_response(resp: aiohttp.ClientResponse) -> Any:
+    """Read a shortener response with a strict decoded-body limit."""
+    if resp.content_length is not None and resp.content_length > MAX_SHORTLINK_RESPONSE_BYTES:
+        raise ValueError("external shortener response exceeds size limit")
+    body = bytearray()
+    while len(body) <= MAX_SHORTLINK_RESPONSE_BYTES:
+        chunk = await resp.content.read(
+            min(16 * 1024, MAX_SHORTLINK_RESPONSE_BYTES + 1 - len(body))
+        )
+        if not chunk:
+            break
+        body.extend(chunk)
+    if len(body) > MAX_SHORTLINK_RESPONSE_BYTES:
+        raise ValueError("external shortener response exceeds size limit")
+    return json.loads(body)
 
 
 async def external_short_url(target: str) -> str | None:
@@ -474,7 +509,7 @@ async def external_short_url(target: str) -> str | None:
             allow_redirects=False,
         ) as resp:
             status = resp.status
-            payload = await resp.json(content_type=None) if 200 <= status < 300 else None
+            payload = await _read_shortlink_response(resp) if 200 <= status < 300 else None
     except Exception as exc:
         log.warning("external shortener unavailable: %s: %s", type(exc).__name__, exc)
         return None
@@ -778,31 +813,25 @@ def looks_like_host_name(name: str | None) -> bool:
     return False
 
 
-async def refresh_sub(
+async def _refresh_sub_locked(
     user_id: int,
     sub: dict[str, Any],
     rename: bool = False,
     meta_only: bool = False,
 ) -> dict[str, Any]:
-    """抓订阅并落库。
-
-    meta_only=True 时返回瘦行（不含 nodes_json，节点数在 node_count 键）。
-    默认行为会把刚写进去的 nodes_json 再读回来，巨型订阅下等于白搬几十 MB；
-    只需要节点数的调用方应该开这个开关，然后读 node_count 而不是 nodes_of()。
-
-    抓取失败或解析出 0 个节点时，只写 last_error，不覆盖已缓存的 nodes_json。
-    """
+    """在同一订阅刷新锁内抓取并落库。"""
     if sub["url"].startswith("uploaded://"):
         # 静态文件只在重新上传时更新；不向不存在的远程地址发请求。
         return await store.update_sub(user_id, int(sub["id"]), return_meta=meta_only, last_error=None) or sub
+
     nodes, meta, err = await fetch_subscription(sub["url"])
-    fields: dict[str, Any] = {
-        "last_error": err,
-        "traffic_used": meta.get("traffic_used"),
-        "traffic_total": meta.get("traffic_total"),
-        "expire_at": meta.get("expire_at"),
-    }
+    fields: dict[str, Any] = {"last_error": err}
     if err is None and nodes:
+        fields.update(
+            traffic_used=meta.get("traffic_used"),
+            traffic_total=meta.get("traffic_total"),
+            expire_at=meta.get("expire_at"),
+        )
         fields["nodes_json"] = json.dumps(nodes, ensure_ascii=False)
         fields["node_count"] = len(nodes)
         profile_name = (meta.get("profile_name") or "").strip()
@@ -810,16 +839,47 @@ async def refresh_sub(
             fields["name"] = profile_name
     elif err is None:
         fields["last_error"] = "订阅中未解析出任何节点"
+    # 失败和零节点刷新只更新错误状态，保留上次有效节点、流量和到期时间。
+    else:
+        fields = {"last_error": err}
+
     updated = await store.update_sub(
-        user_id, int(sub["id"]), return_meta=meta_only, **fields
+        user_id,
+        int(sub["id"]),
+        return_meta=meta_only,
+        expected_url=str(sub["url"]),
+        **fields,
     )
     if updated is None:
+        # URL 在抓取期间被更换：丢弃旧响应，返回当前行，绝不把旧节点/元数据写到新 URL。
+        current = await (
+            store.get_sub_meta(user_id, int(sub["id"]))
+            if meta_only
+            else store.get_sub(user_id, int(sub["id"]))
+        )
+        if current is not None:
+            return current
         fallback = dict(sub)
         if "node_count" in fields:
             fallback["node_count"] = fields["node_count"]
         fallback["last_error"] = fields["last_error"]
         return fallback
     return updated
+
+
+async def refresh_sub(
+    user_id: int,
+    sub: dict[str, Any],
+    rename: bool = False,
+    meta_only: bool = False,
+) -> dict[str, Any]:
+    """串行刷新同一订阅，并基于锁内最新 URL 提交结果。"""
+    sub_id = int(sub["id"])
+    async with _refresh_lock(user_id, sub_id):
+        current = await store.get_sub_meta(user_id, sub_id)
+        if current is None:
+            return {**sub, "last_error": "订阅不存在或已被删除"}
+        return await _refresh_sub_locked(user_id, current, rename=rename, meta_only=meta_only)
 
 
 def sort_subs(subs: list[dict[str, Any]], sort_mode: str) -> list[dict[str, Any]]:
@@ -880,15 +940,26 @@ async def render_list(user_id: int, page: int = 0, sort_mode: str = "默认") ->
     return text, list_keyboard(page, len(subs), page_size, items, sort_mode=sort_mode)
 
 
+def _share_claim_url(bot: Any, code: str) -> str:
+    return f"https://t.me/{get_bot_username(bot)}?start=claim_{quote(code, safe='')}"
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # ── 检查是否有私密分享单次临时授权参数 (claim_{code}) ────────────────────────────
     args = context.args or []
     if args and args[0].startswith("claim_"):
+        chat = update.effective_chat
+        message = update.effective_message
+        user = update.effective_user
+        if chat is None or message is None or user is None:
+            return
+        if chat.type != "private":
+            await message.reply_text("私密分享只能在与 Bot 的私聊中领取，请点击原分享卡片进入私聊。", do_quote=False)
+            return
         code = args[0][6:]
-        user_id = update.effective_user.id if update.effective_user else 0
-        ok, msg, share = await store.claim_share(code, user_id)
+        ok, msg, share = await store.claim_share(code, user.id)
         if not ok:
-            await update.effective_message.reply_html(
+            await message.reply_html(
                 f"🔒 <b>私密分享领取失败</b>\n\n原因: <code>{html.escape(msg)}</code>\n\n"
                 "<i>此分享可能已被领完、已过期或限制了指定接收人。</i>"
             )
@@ -906,15 +977,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "💡 <b>轻触上方灰底内容即可直接复制。</b>\n"
             "<i>（本次为单次私密提取临时授权，不包含 Bot 管理员权限）</i>"
         )
-        await update.effective_message.reply_html(
-            resp_text,
-            disable_web_page_preview=True,
-        )
+        await message.reply_html(resp_text, disable_web_page_preview=True)
 
         # ── 同步更新群聊里的原卡片消息 (若已捕获 inline_message_id) ───────────────────
         imid = share.get("inline_message_id")
         if imid:
-            bot_username = get_bot_username(context.bot)
             target_uid = share.get("target_user_id")
             if claimed >= max_v:
                 new_card_text = (
@@ -945,13 +1012,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         text=new_card_text,
                         parse_mode=ParseMode.HTML,
                         reply_markup=InlineKeyboardMarkup([
-                            [InlineKeyboardButton(btn_lbl, url=f"https://t.me/{bot_username}?start=claim_{code}")]
+                            [InlineKeyboardButton(btn_lbl, url=_share_claim_url(context.bot, code))]
                         ]),
                     )
 
         return
 
-    # 无单次授权参数时，严格执行管理员白名单检查
+    # 非领取命令仍需普通使用权限。
     if await deny(update):
         return
 
@@ -2594,32 +2661,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         name = name[:64].strip()
         url = clean_url_token(url)
         if is_valid_http_url(url):
-            clean_url = url.rstrip("/")
-            existing = [s for s in await store.list_subs_meta(user_id) if s["url"].rstrip("/") == clean_url]
-            if existing:
-                sub = existing[0]
-                if name:
-                    await store.update_sub(user_id, int(sub["id"]), name=name)
-                sub = await refresh_sub(
-                    user_id, sub, rename=not bool(name), meta_only=True
-                )
-                subs = await store.list_subs_meta(user_id)
-                idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == int(sub["id"])), 1)
-                await update.effective_message.reply_html(
-                    _format_single_sub_receipt("🔄 <b>订阅已存在，已为您自动更新</b>", sub, idx),
-                    reply_markup=_sub_receipt_keyboard([sub]),
-                    disable_web_page_preview=True,
-                )
-                return
-
-            sub = await store.add_sub(user_id, name or urlparse(url).netloc or "订阅", url)
+            sub, created_new = await store.add_or_get_sub(
+                user_id, name or urlparse(url).netloc or "订阅", url
+            )
+            if name and not created_new:
+                sub = await store.update_sub(
+                    user_id, int(sub["id"]), return_meta=True, name=name
+                ) or sub
             sub = await refresh_sub(
                 user_id, sub, rename=not bool(name), meta_only=True
             )
             subs = await store.list_subs_meta(user_id)
             idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == int(sub["id"])), None)
+            title = "✅ <b>已添加订阅</b>" if created_new else "🔄 <b>订阅已存在，已为您自动更新</b>"
             await update.effective_message.reply_html(
-                _format_single_sub_receipt("✅ <b>已添加订阅</b>", sub, idx),
+                _format_single_sub_receipt(title, sub, idx),
                 reply_markup=_sub_receipt_keyboard([sub]),
                 disable_web_page_preview=True,
             )
@@ -2629,8 +2685,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     urls = _unique([clean_url_token(u) for u in re.findall(r"https?://\S+", text)])
     urls = [u for u in urls if is_valid_http_url(u)]
     if urls and not extract_share_links(text):
-        existing_subs = await store.list_subs_meta(user_id)
-        existing_url_map = {s["url"].rstrip("/"): s for s in existing_subs}
+        existing_url_map = {s["url"].rstrip("/"): s for s in await store.list_subs_meta(user_id)}
         tasks_spec: list[tuple[bool, dict[str, Any]]] = []
         # 单条消息新增订阅数与文件导入共用上限，防止一次粘贴几十条把机场并发打爆
         new_budget = MAX_IMPORTED_SUBSCRIPTIONS
@@ -2638,17 +2693,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         for url in urls:
             clean_url = url.rstrip("/")
-            if clean_url in existing_url_map:
-                tasks_spec.append((False, existing_url_map[clean_url]))
-            else:
-                if new_budget <= 0:
-                    skipped_new += 1
-                    continue
+            if clean_url not in existing_url_map and new_budget <= 0:
+                skipped_new += 1
+                continue
+            if clean_url not in existing_url_map:
                 new_budget -= 1
-                name = urlparse(url).netloc or "订阅"
-                sub = await store.add_sub(user_id, name, url)
-                existing_url_map[clean_url] = sub
-                tasks_spec.append((True, sub))
+            name = urlparse(url).netloc or "订阅"
+            sub, created_new = await store.add_or_get_sub(user_id, name, url)
+            existing_url_map[clean_url] = sub
+            tasks_spec.append((created_new, sub))
 
         sem = asyncio.Semaphore(max(1, UPDATE_CONCURRENCY))
 
@@ -2755,7 +2808,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     user_id = scope_owner(update)
-    parsed_nodes = parse_nodes_from_text(text)
+    try:
+        parsed_nodes = parse_nodes_from_text(text, max_nodes=MAX_IMPORTED_NODES)
+    except SubscriptionParseError as exc:
+        await status.edit_text(
+            f"❌ <b>文件解析失败</b>：{html.escape(str(exc))}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
     created: list[tuple[str, int]] = []
     imported_subs: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -2764,31 +2824,22 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if parsed_nodes:
         name = filename.rsplit("/", 1)[-1].rsplit(".", 1)[0][:64] or "导入配置"
         # 节点文件按名称更新同一导入订阅，TXT 与 YAML 使用相同列表入口。
-        existing_imported = [s for s in await store.list_subs_meta(user_id) if s.get("name") == name and s.get("url", "").startswith("uploaded://")]
-        if existing_imported:
-            old_sub = existing_imported[0]
-            upd_sub = await store.update_sub(user_id, int(old_sub["id"]), return_meta=True, nodes_json=json.dumps(parsed_nodes[:MAX_IMPORTED_NODES], ensure_ascii=False), last_error=None)
-            created.append((f"{name} (已覆盖更新)", len(parsed_nodes[:MAX_IMPORTED_NODES])))
-            if upd_sub:
-                imported_subs.append(upd_sub)
-        else:
-            local = await store.add_imported_sub(user_id, name, parsed_nodes[:MAX_IMPORTED_NODES])
+        local, created_new = await store.upsert_imported_sub(
+            user_id, name, parsed_nodes[:MAX_IMPORTED_NODES]
+        )
+        if created_new:
             created.append((str(local["name"]), len(parsed_nodes[:MAX_IMPORTED_NODES])))
-            imported_subs.append(local)
+        else:
+            created.append((f"{name} (已覆盖更新)", len(parsed_nodes[:MAX_IMPORTED_NODES])))
+        imported_subs.append(await store.get_sub_meta(user_id, int(local["id"])) or local)
     if not parsed_nodes or all(node.get("share") for node in parsed_nodes):
-        existing_url_norm = {sub["url"].rstrip("/"): sub for sub in await store.list_subs_meta(user_id)}
         urls = _unique(value.rstrip(".,;:!?)]}>\"\'") for value in re.findall(r"https?://[^\s<>\"]+", text))
         doc_specs: list[tuple[bool, str, dict[str, Any]]] = []
         for url in urls[:MAX_IMPORTED_SUBSCRIPTIONS]:
-            clean_url = url.rstrip("/")
-            if clean_url in existing_url_norm:
-                doc_specs.append((False, clean_url, existing_url_norm[clean_url]))
-                continue
             name = urlparse(url).netloc or "订阅"
             try:
-                sub = await store.add_sub(user_id, name, url)
-                existing_url_norm[clean_url] = sub
-                doc_specs.append((True, name, sub))
+                sub, created_new = await store.add_or_get_sub(user_id, name, url)
+                doc_specs.append((created_new, name, sub))
             except Exception as exc:
                 failures.append(f"{name}: {exc}")
 
@@ -2894,11 +2945,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not q:
         return
     data = q.data or ""
-    user_id = update.effective_user.id if update.effective_user else 0
 
-    # ── 公开私密分享领取：任何人均可参与，不受管理员白名单拦截 ─────────────────────
+    # 内联回调不一定带聊天类型。按钮只打开私聊，核销和展示统一由私聊命令处理。
     if data.startswith("share:c:"):
-        code = data.split(":")[-1]
+        code = data.removeprefix("share:c:")
         # 内联卡片的回调自带 inline_message_id：即使 BotFather 未开启 inline feedback
         # （收不到 ChosenInlineResult），首次点击时也能补绑，后续 /start 领取才能同步更新卡片，
         # 且已发出的卡片不会再被 purge_unsent_share_drafts 当作“未发出草稿”误删。
@@ -2908,96 +2958,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 existing = await store.get_share(code)
                 if existing and not existing.get("inline_message_id"):
                     await store.bind_inline_message_id(code, imid)
-        ok, msg, share = await store.claim_share(code, user_id)
-        if not ok:
-            await q.answer(truncate_utf16(msg, TG_CALLBACK_ALERT_LIMIT), show_alert=True)
-            if share and (share["claimed_count"] >= share["max_views"] or share["expire_at"] < int(time.time())):
-                with suppress(Exception):
-                    await q.edit_message_text(
-                        f"🔒 <b>私密分享已失效</b>\n\n原因: {html.escape(msg)}\n来自: {html.escape(share.get('sender_name') or '用户')}",
-                        parse_mode=ParseMode.HTML,
-                    )
-            return
-
-        # 成功：尝试通过私聊把内容发给他 (各字段独立隔离灰框，轻触即可单独复制)
-        sent_pm = False
-        pm_err = ""
-        split_body = format_split_share_content(share["content"])
-        pm_text = (
-            "🎁 <b>您领取的私密分享内容如下：</b>\n"
-            f"👤 来自: {html.escape(share.get('sender_name') or '用户')}\n\n"
-            f"{split_body}\n\n"
-            "<i>💡 轻触上方灰底内容即可直接复制。</i>"
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=pm_text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-            sent_pm = True
-        except Exception as e:
-            pm_err = str(e)
-
-        bot_user = get_bot_username(context.bot)
-        if sent_pm:
-            alert_msg = (
-                f"🎁 领取成功！\n\n"
-                f"内容已私信送达 @{bot_user}，轻触私信灰底框即可一键复制！\n\n"
-                f"预览：\n{share['content']}"
-            )
-        else:
-            alert_msg = (
-                f"🎁 领取成功！\n\n"
-                f"{share['content']}\n\n"
-                f"💡 建议先去 @{bot_user} 发送 /start 启用私聊，以后领取自动送达私聊可直接复制！"
-            )
-
-        # Telegram 回调弹窗上限 200 字符（按 UTF-16 计，emoji 占 2）；按码点切 190 仍可能超限报错
-        await q.answer(truncate_utf16(alert_msg, TG_CALLBACK_ALERT_LIMIT), show_alert=True)
-
-        # 原地更新卡片进度
-        claimed = share["claimed_count"]
-        max_v = share["max_views"]
-        sender = share.get("sender_name") or "用户"
-        target_uid = share.get("target_user_id")
-
-        if claimed >= max_v:
-            new_text = (
-                "🔒 <b>私密分享 (已领完)</b>\n\n"
-                f"👤 来自: {html.escape(sender)}\n"
-                f"📦 份数: <code>{claimed}/{max_v}</code> (已满)\n"
-                "<i>此分享已全部被领取。</i>"
-            )
-            with suppress(Exception):
-                await q.edit_message_text(
-                    new_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔒 已领完", callback_data="noop")]
-                    ]),
-                )
-        else:
-            new_text = (
-                "🔒 <b>私密分享</b>\n\n"
-                f"👤 来自: {html.escape(sender)}\n"
-                f"📦 份数: <code>{claimed}/{max_v}</code>\n"
-            )
-            if target_uid:
-                new_text += f"🎯 指定接收人: <code>{target_uid}</code>\n"
-            new_text += "\n<i>点击下方按钮即可进入 Bot 领取。</i>"
-            with suppress(Exception):
-                await q.edit_message_text(
-                    new_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton(f"🎁 领取 ({claimed}/{max_v})", callback_data=f"share:c:{code}")]
-                    ]),
-                )
+        await q.answer(url=_share_claim_url(context.bot, code))
         return
 
-    # 管理员白名单拦截（其余管理指令如删除、刷新、导出必须经过授权）
+    # 其余管理指令如删除、刷新、导出必须经过授权。
     if await deny(update):
         return
     user_id = scope_owner(update)
@@ -3953,7 +3917,6 @@ async def on_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if not any(c[1]["id"] == s["id"] for c in candidate_subs):
                     candidate_subs.append((i, s))
 
-        bot_username = get_bot_username(context.bot)
         # 为每一个匹配到的订阅生成一个专属私密分享卡片 (最多前 5 个最匹配的)
         target_hint = f" | 指定: {target_user_id}" if target_user_id else ""
         for display_idx, sub in candidate_subs[:5]:
@@ -4182,11 +4145,15 @@ async def check_and_notify_alerts(
     *,
     cooldown_seconds: int = 86400,
 ) -> list[str]:
-    """检查用户订阅的临期与低流量状态，24h 内同一订阅同一告警只推送一次。"""
+    """检查用户订阅的临期与低流量状态，24h 内同一订阅同一告警只推送一次。
+
+    冷却时间只在对应分片发送成功后写入；发送失败或未提供 bot 时不写冷却，
+    下次巡检会重新尝试，避免 Telegram 瞬时失败导致告警丢失。
+    """
     if subs is None:
         subs = await store.list_subs_meta(user_id)
     now = int(time.time())
-    alerts: list[str] = []
+    pending: list[tuple[str, str]] = []
     expire_threshold = max(1, int(config.ALERT_EXPIRE_DAYS)) * 86400
     traffic_threshold = float(max(1, int(config.ALERT_TRAFFIC_GB)))
 
@@ -4200,8 +4167,7 @@ async def check_and_notify_alerts(
             if now - last_sent >= cooldown_seconds:
                 days_left = max(0, (int(exp) - now) // 86400)
                 hours_left = max(0, ((int(exp) - now) % 86400) // 3600)
-                alerts.append(f"⏳ <b>{name}</b> 即将到期（剩余 {days_left}天{hours_left}小时）")
-                await store.set_meta(key, str(now))
+                pending.append((f"⏳ <b>{name}</b> 即将到期（剩余 {days_left}天{hours_left}小时）", key))
 
         remain = remain_traffic_gb(sub)
         total = sub.get("traffic_total")
@@ -4209,31 +4175,39 @@ async def check_and_notify_alerts(
             key = f"alert_trf:{user_id}:{sub_id}"
             last_sent = int(await store.get_meta(key) or "0")
             if now - last_sent >= cooldown_seconds:
-                alerts.append(f"📉 <b>{name}</b> 剩余流量不足（仅剩 {remain:.2f} GB）")
-                await store.set_meta(key, str(now))
+                pending.append((f"📉 <b>{name}</b> 剩余流量不足（仅剩 {remain:.2f} GB）", key))
 
-    if alerts and bot is not None:
+    alerts = [text for text, _key in pending]
+    if pending and bot is not None:
         header = "🔔 <b>订阅巡检提醒</b>\n\n"
         footer = "\n\n<i>发送 /list 或 /expire 查看详情。</i>"
-        # 订阅很多时单条提醒可能超过 4096 字符而发送失败（且冷却标记已写入，提醒会静默丢失），按预算分片
-        chunks: list[list[str]] = [[]]
+        # 订阅很多时单条提醒可能超过 4096 字符；按预算分片，
+        # 每个分片发送成功后才记录该分片内告警的冷却时间。
+        chunks: list[list[tuple[str, str]]] = [[]]
         used = 0
-        for a in alerts:
-            line = f"• {a}"
+        for item in pending:
+            line = f"• {item[0]}"
             cost = _utf16_len(line) + 1
             if chunks[-1] and used + cost > TG_SAFE_BODY - 200:
                 chunks.append([])
                 used = 0
-            chunks[-1].append(line)
+            chunks[-1].append(item)
             used += cost
         for part in chunks:
-            with suppress(Exception):
+            text = header + "\n".join(f"• {alert}" for alert, _key in part) + footer
+            try:
                 await bot.send_message(
                     chat_id=user_id,
-                    text=header + "\n".join(part) + footer,
+                    text=text,
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
                 )
+            except Exception as exc:
+                log.warning("alert delivery failed for user %s: %s", user_id, exc)
+                continue
+            sent_at = int(time.time())
+            for _alert, key in part:
+                await store.set_meta(key, str(sent_at))
     return alerts
 
 

@@ -282,6 +282,59 @@ proxies:
         self.assertEqual(alerts_second, [])
         self.assertEqual(fake_bot.send_message.await_count, 1)
 
+    async def test_failed_alert_send_retries_until_delivery_succeeds(self) -> None:
+        now = int(time.time())
+        sub = await B.store.add_sub(1, "AlertSub", "https://alert.example/sub")
+        sid = int(sub["id"])
+        await B.store.update_sub(
+            1, sid, expire_at=now + 3600, traffic_used=99.0, traffic_total=100.0
+        )
+
+        failing_bot = NS(send_message=AsyncMock(side_effect=RuntimeError("telegram down")))
+        first = await B.check_and_notify_alerts(failing_bot, 1)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(failing_bot.send_message.await_count, 1)
+        self.assertIsNone(await B.store.get_meta(f"alert_exp:1:{sid}"))
+        self.assertIsNone(await B.store.get_meta(f"alert_trf:1:{sid}"))
+
+        working_bot = NS(send_message=AsyncMock())
+        second = await B.check_and_notify_alerts(working_bot, 1)
+        self.assertEqual(len(second), 2)
+        self.assertEqual(working_bot.send_message.await_count, 1)
+        self.assertIsNotNone(await B.store.get_meta(f"alert_exp:1:{sid}"))
+        self.assertIsNotNone(await B.store.get_meta(f"alert_trf:1:{sid}"))
+
+        third = await B.check_and_notify_alerts(working_bot, 1)
+        self.assertEqual(third, [])
+        self.assertEqual(working_bot.send_message.await_count, 1)
+
+    async def test_partial_alert_chunk_failure_records_only_delivered_chunk(self) -> None:
+        now = int(time.time())
+        sub = await B.store.add_sub(1, "AlertSub", "https://alert.example/sub")
+        sid = int(sub["id"])
+        await B.store.update_sub(
+            1, sid, expire_at=now + 3600, traffic_used=99.0, traffic_total=100.0
+        )
+
+        flaky_bot = NS(send_message=AsyncMock(side_effect=[None, RuntimeError("second chunk failed")]))
+        with patch.object(B, "TG_SAFE_BODY", 220):
+            first = await B.check_and_notify_alerts(flaky_bot, 1)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(flaky_bot.send_message.await_count, 2)
+        self.assertIsNotNone(await B.store.get_meta(f"alert_exp:1:{sid}"))
+        self.assertIsNone(await B.store.get_meta(f"alert_trf:1:{sid}"))
+
+        retry_bot = NS(send_message=AsyncMock())
+        with patch.object(B, "TG_SAFE_BODY", 220):
+            second = await B.check_and_notify_alerts(retry_bot, 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(retry_bot.send_message.await_count, 1)
+        self.assertIsNotNone(await B.store.get_meta(f"alert_trf:1:{sid}"))
+
+        third = await B.check_and_notify_alerts(retry_bot, 1)
+        self.assertEqual(third, [])
+        self.assertEqual(retry_bot.send_message.await_count, 1)
+
     async def test_ui_enhancements_temp_tosub_recycle_batch_editurl_and_retoken(self) -> None:
         # 1. 临时节点单删与一键转正式订阅
         await B.store.add_temp(1, "vless://11111111-1111-1111-1111-111111111111@a.example.com:443#NodeA", "NodeA")

@@ -13,6 +13,15 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
 
 MAX_SUBSCRIPTION_REDIRECTS = 5
 MAX_SUBSCRIPTION_BYTES = 10 * 1024 * 1024
+# YAML 别名（anchor/alias）在展开后可能把很小的输入放大成巨大的 JSON。
+# 允许正常的小规模别名，但限制展开后的字节数和相对输入的增长倍数。
+MAX_YAML_EXPANDED_BYTES = 16 * 1024 * 1024
+MAX_YAML_EXPANSION_RATIO = 8
+MIN_YAML_EXPANDED_BYTES = 64 * 1024
+
+
+class SubscriptionParseError(ValueError):
+    """结构化订阅解析结果超出安全边界时抛出。"""
 
 
 import aiohttp
@@ -185,14 +194,14 @@ def _decode_base64_document(text: str) -> str | None:
     return payload or None
 
 
-def decode_maybe_base64(text: str) -> str:
+def decode_maybe_base64(text: str, max_nodes: int | None = None) -> str:
     stripped = _strip_leading_bom(text or "").strip()
     if not stripped:
         return ""
     payload = _decode_base64_document(stripped)
     if not payload or payload == stripped:
         return stripped
-    if _structured_nodes(payload) or extract_share_links(payload):
+    if _structured_nodes(payload, max_nodes=max_nodes) or extract_share_links(payload):
         return payload
     return stripped
 
@@ -407,9 +416,13 @@ def _is_proxy_mapping(item: Any) -> bool:
     )
 
 
-def _nodes_from_proxy_list(items: list[Any]) -> list[dict[str, Any]]:
+def _nodes_from_proxy_list(
+    items: list[Any], max_nodes: int | None = None
+) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for item in items:
+        if max_nodes is not None and len(nodes) >= max_nodes:
+            break
         if not _is_proxy_mapping(item):
             continue
         node = dict(item)
@@ -418,9 +431,13 @@ def _nodes_from_proxy_list(items: list[Any]) -> list[dict[str, Any]]:
     return nodes
 
 
-def _nodes_from_singbox_outbounds(outbounds: list[Any]) -> list[dict[str, Any]]:
+def _nodes_from_singbox_outbounds(
+    outbounds: list[Any], max_nodes: int | None = None
+) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for ob in outbounds:
+        if max_nodes is not None and len(nodes) >= max_nodes:
+            break
         if not isinstance(ob, dict):
             continue
         if ob.get("type") in _SINGBOX_SKIP_TYPES:
@@ -432,25 +449,45 @@ def _nodes_from_singbox_outbounds(outbounds: list[Any]) -> list[dict[str, Any]]:
     return nodes
 
 
-def _nodes_from_loaded(data: Any) -> list[dict[str, Any]]:
+def _nodes_from_loaded(data: Any, max_nodes: int | None = None) -> list[dict[str, Any]]:
     """只取 Clash proxies、独立节点列表或 sing-box outbounds。
 
     rules、proxy-groups 和其它元数据映射不会被当成节点。
     """
     if isinstance(data, list):
-        return _nodes_from_proxy_list(data)
+        return _nodes_from_proxy_list(data, max_nodes=max_nodes)
     if not isinstance(data, dict):
         return []
     proxies = data.get("proxies")
     if isinstance(proxies, list):
-        return _nodes_from_proxy_list(proxies)
+        return _nodes_from_proxy_list(proxies, max_nodes=max_nodes)
     outbounds = data.get("outbounds")
     if isinstance(outbounds, list):
-        return _nodes_from_singbox_outbounds(outbounds)
+        return _nodes_from_singbox_outbounds(outbounds, max_nodes=max_nodes)
     return []
 
 
-def _structured_nodes(text: str) -> list[dict[str, Any]]:
+def _validate_yaml_nodes(nodes: list[dict[str, Any]], source_bytes: int) -> None:
+    """在序列化前限制 YAML 别名展开后的体积，避免小文件放大内存。"""
+    limit = min(
+        MAX_YAML_EXPANDED_BYTES,
+        max(MIN_YAML_EXPANDED_BYTES, source_bytes * MAX_YAML_EXPANSION_RATIO),
+    )
+    total = 0
+    try:
+        for chunk in json.JSONEncoder(ensure_ascii=False).iterencode(nodes):
+            total += len(chunk.encode("utf-8"))
+            if total > limit:
+                raise SubscriptionParseError(
+                    f"YAML 别名展开后数据量过大（超过 {limit // 1024} KiB），已拒绝导入"
+                )
+    except SubscriptionParseError:
+        raise
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise SubscriptionParseError("YAML 节点包含无法安全序列化的字段，已拒绝导入") from exc
+
+
+def _structured_nodes(text: str, max_nodes: int | None = None) -> list[dict[str, Any]]:
     text = _strip_leading_bom(text).strip()
     if not text:
         return []
@@ -461,19 +498,24 @@ def _structured_nodes(text: str) -> list[dict[str, Any]]:
         except Exception:
             loaded = None
         else:
-            nodes = _nodes_from_loaded(loaded)
+            nodes = _nodes_from_loaded(loaded, max_nodes=max_nodes)
             if nodes:
                 return nodes
     try:
         loaded = yaml.safe_load(text)
     except Exception:
         return []
-    return _nodes_from_loaded(loaded)
+    nodes = _nodes_from_loaded(loaded, max_nodes=max_nodes)
+    if nodes:
+        _validate_yaml_nodes(nodes, len(text.encode("utf-8")))
+    return nodes
 
 
-def _nodes_from_shares(text: str) -> list[dict[str, Any]]:
+def _nodes_from_shares(text: str, max_nodes: int | None = None) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for link in extract_share_links(text):
+        if max_nodes is not None and len(nodes) >= max_nodes:
+            break
         try:
             node = parse_share_link(link)
         except Exception:
@@ -483,24 +525,24 @@ def _nodes_from_shares(text: str) -> list[dict[str, Any]]:
     return nodes
 
 
-def _nodes_from_plain(text: str) -> list[dict[str, Any]]:
-    nodes = _structured_nodes(text)
+def _nodes_from_plain(text: str, max_nodes: int | None = None) -> list[dict[str, Any]]:
+    nodes = _structured_nodes(text, max_nodes=max_nodes)
     if nodes:
         return nodes
-    return _nodes_from_shares(text)
+    return _nodes_from_shares(text, max_nodes=max_nodes)
 
 
-def parse_nodes_from_text(text: str) -> list[dict[str, Any]]:
+def parse_nodes_from_text(text: str, max_nodes: int | None = None) -> list[dict[str, Any]]:
     text = _strip_leading_bom(text or "").strip()
     if not text:
         return []
     # 整段都是 Base64 时先解码。折行后逐行解会截断 URI，不能抢在完整文档前面。
-    decoded = decode_maybe_base64(text)
+    decoded = decode_maybe_base64(text, max_nodes=max_nodes)
     if decoded and decoded != text:
-        nodes = _nodes_from_plain(decoded)
+        nodes = _nodes_from_plain(decoded, max_nodes=max_nodes)
         if nodes:
             return nodes
-    return _nodes_from_plain(text)
+    return _nodes_from_plain(text, max_nodes=max_nodes)
 
 
 def _decode_profile_title(raw: str) -> str:

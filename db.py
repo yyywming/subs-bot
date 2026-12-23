@@ -33,6 +33,14 @@ _DELETED_META_COLS = (
 )
 
 
+def _normalize_subscription_url(url: str) -> str:
+    """Normalize only the trailing slash for remote subscription identity."""
+    value = str(url or "").strip()
+    if value.startswith("uploaded://"):
+        return value
+    return value.rstrip("/")
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,7 +160,8 @@ class Store:
 
     并发安全：aiosqlite 每条连接背后是单线程，但 read-modify-write 型操作
     （如 claim_share）跨多条语句，必须整块串行化，否则两个协程的事务会互相
-    穿插。因此 connection() 全程持有 _lock。单次操作耗时 <1ms，锁竞争可忽略。
+    穿插。因此 connection() 全程持有 _lock。跨 Store 并发导入由 SQLite
+    BEGIN IMMEDIATE 串行化。单次操作耗时 <1ms，锁竞争可忽略。
     调用方签名不变，22 个使用点零改动。
     """
 
@@ -180,6 +189,15 @@ class Store:
         db = await aiosqlite.connect(self.path)
         db.row_factory = aiosqlite.Row
         await db.executescript(SCHEMA)
+        # 查询索引只加速身份查找；保留历史重复行，避免使其现有 Token/短链失效。
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subscriptions_remote_identity "
+            "ON subscriptions(user_id, rtrim(url, '/')) WHERE url NOT LIKE 'uploaded://%'"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_subscriptions_uploaded_name "
+            "ON subscriptions(user_id, name) WHERE url LIKE 'uploaded://%'"
+        )
         # 安全迁移：为现有数据库补全后加的列（列已存在时抛错属正常）
         for table, col, decl in (
             ("shares", "inline_message_id", "TEXT"),
@@ -198,6 +216,7 @@ class Store:
         await self._cleanup_expired(db)
         self._conn = db
         self._ready = True
+
 
     async def _cleanup_expired(self, db: aiosqlite.Connection) -> dict[str, int]:
         """删除已不可用的历史记录；不改变仍在有效期内的功能数据。"""
@@ -371,8 +390,6 @@ class Store:
                 continue
             seen.add(term)
             clean_terms.append(term)
-            if len(clean_terms) >= 8:
-                break
         if not clean_terms:
             return {}
 
@@ -426,24 +443,70 @@ class Store:
                 results[term] = {int(r["id"]) for r in rows}
         return results
 
-    async def add_sub(self, user_id: int, name: str, url: str) -> dict[str, Any]:
+    async def add_or_get_sub(
+        self, user_id: int, name: str, url: str
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically return an existing remote subscription or insert one."""
+        normalized_url = _normalize_subscription_url(url)
         now = int(time.time())
         token = secrets.token_urlsafe(12)
         async with self.connection() as db:
-            cur = await db.execute(
-                """INSERT INTO subscriptions
-                (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,created_at,updated_at)
-                VALUES (?,?,?,?,NULL,NULL,NULL,'[]',?,?)""",
-                (user_id, name, url, token, now, now),
-            )
-            await db.commit()
-            sub_id = int(cur.lastrowid)
-        sub = await self.get_sub(user_id, sub_id)
-        assert sub is not None
-        return sub
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    f"""SELECT {_META_COLS} FROM subscriptions
+                       WHERE user_id=? AND url NOT LIKE 'uploaded://%'
+                         AND rtrim(url, '/')=?
+                       ORDER BY id ASC LIMIT 1""",
+                    (user_id, normalized_url),
+                )
+                row = await cur.fetchone()
+                if row is not None:
+                    sub_id = int(row["id"])
+                    if str(row["url"]) != normalized_url:
+                        await db.execute(
+                            "UPDATE subscriptions SET url=?, updated_at=? WHERE user_id=? AND id=?",
+                            (normalized_url, now, user_id, sub_id),
+                        )
+                    await db.commit()
+                    cur = await db.execute(
+                        f"SELECT {_META_COLS} FROM subscriptions WHERE user_id=? AND id=?",
+                        (user_id, sub_id),
+                    )
+                    row = await cur.fetchone()
+                    assert row is not None
+                    return dict(row), False
+
+                cur = await db.execute(
+                    """INSERT INTO subscriptions
+                    (user_id,name,url,token,expire_at,traffic_used,traffic_total,nodes_json,created_at,updated_at)
+                    VALUES (?,?,?,?,NULL,NULL,NULL,'[]',?,?)""",
+                    (user_id, name, normalized_url, token, now, now),
+                )
+                await db.commit()
+                cur = await db.execute(
+                    f"SELECT {_META_COLS} FROM subscriptions WHERE user_id=? AND id=?",
+                    (user_id, int(cur.lastrowid)),
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                return dict(row), True
+            except BaseException:
+                await db.rollback()
+                raise
+
+    async def add_sub(self, user_id: int, name: str, url: str) -> dict[str, Any]:
+        sub, _created = await self.add_or_get_sub(user_id, name, url)
+        return await self.get_sub(user_id, int(sub["id"])) or sub
 
     async def update_sub(
-        self, user_id: int, sub_id: int, *, return_meta: bool = False, **fields: Any
+        self,
+        user_id: int,
+        sub_id: int,
+        *,
+        return_meta: bool = False,
+        expected_url: str | None = None,
+        **fields: Any,
     ) -> dict[str, Any] | None:
         """更新订阅字段。
 
@@ -452,6 +515,8 @@ class Store:
 
         return_meta=True 时回瘦行（不含 nodes_json）。巨型订阅下默认行为等于
         "写完几十 MB 再读回几十 MB"，只想拿回节点数的调用方应该开这个开关。
+        expected_url 用于刷新写回的乐观校验：如果用户在网络请求期间更换了订阅 URL，
+        本次旧响应不再匹配 WHERE 条件，也就不会覆盖新 URL 的缓存。
         """
         if not fields:
             return await (self.get_sub_meta if return_meta else self.get_sub)(user_id, sub_id)
@@ -470,12 +535,16 @@ class Store:
             fields["node_count"] = max(0, int(fields["node_count"]))
         fields["updated_at"] = int(time.time())
         cols = ", ".join(f"{k}=?" for k in fields)
+        where = "WHERE user_id=? AND id=?"
         vals = list(fields.values()) + [user_id, sub_id]
+        if expected_url is not None:
+            where += " AND url=?"
+            vals.append(expected_url)
         async with self.connection() as db:
-            await db.execute(
-                f"UPDATE subscriptions SET {cols} WHERE user_id=? AND id=?", vals
-            )
+            cur = await db.execute(f"UPDATE subscriptions SET {cols} {where}", vals)
             await db.commit()
+            if expected_url is not None and cur.rowcount <= 0:
+                return None
         return await (self.get_sub_meta if return_meta else self.get_sub)(user_id, sub_id)
 
     async def rotate_sub_token(self, user_id: int, sub_id: int) -> dict[str, Any] | None:
@@ -609,27 +678,60 @@ class Store:
         # Re-inserting would invalidate callback IDs and unnecessarily risk data loss.
         return await self.count_subs(user_id)
 
+    async def upsert_imported_sub(
+        self, user_id: int, name: str, nodes: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically replace a user's uploaded file subscription by filename."""
+        clean_name = name[:64] or "导入配置"
+        nodes_json = json.dumps(nodes, ensure_ascii=False)
+        now = int(time.time())
+        async with self.connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    """SELECT id FROM subscriptions
+                       WHERE user_id=? AND name=? AND url LIKE 'uploaded://%'
+                       ORDER BY id ASC LIMIT 1""",
+                    (user_id, clean_name),
+                )
+                existing = await cur.fetchone()
+                created = existing is None
+                if existing is None:
+                    token = secrets.token_urlsafe(12)
+                    local_url = f"uploaded://{secrets.token_urlsafe(8)}"
+                    cur = await db.execute(
+                        """INSERT INTO subscriptions
+                        (user_id,name,url,token,expire_at,traffic_used,traffic_total,
+                         nodes_json,node_count,created_at,updated_at)
+                        VALUES (?,?,?,?,NULL,NULL,NULL,?,?,?,?)""",
+                        (user_id, clean_name, local_url, token, nodes_json, len(nodes), now, now),
+                    )
+                    sub_id = int(cur.lastrowid)
+                else:
+                    sub_id = int(existing["id"])
+                    await db.execute(
+                        """UPDATE subscriptions
+                           SET nodes_json=?, node_count=?, last_error=NULL, updated_at=?
+                           WHERE user_id=? AND id=?""",
+                        (nodes_json, len(nodes), now, user_id, sub_id),
+                    )
+                await db.commit()
+                cur = await db.execute(
+                    "SELECT * FROM subscriptions WHERE user_id=? AND id=?",
+                    (user_id, sub_id),
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                return dict(row), created
+            except BaseException:
+                await db.rollback()
+                raise
+
+
     async def add_imported_sub(
         self, user_id: int, name: str, nodes: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        now = int(time.time())
-        token = secrets.token_urlsafe(12)
-        local_url = f"uploaded://{secrets.token_urlsafe(8)}"
-        async with self.connection() as db:
-            cur = await db.execute(
-                """INSERT INTO subscriptions
-                (user_id,name,url,token,expire_at,traffic_used,traffic_total,
-                 nodes_json,node_count,created_at,updated_at)
-                VALUES (?,?,?,?,NULL,NULL,NULL,?,?,?,?)""",
-                (
-                    user_id, name[:64] or "导入配置", local_url, token,
-                    json.dumps(nodes, ensure_ascii=False), len(nodes), now, now,
-                ),
-            )
-            await db.commit()
-            sub_id = int(cur.lastrowid)
-        sub = await self.get_sub(user_id, sub_id)
-        assert sub is not None
+        sub, _created = await self.upsert_imported_sub(user_id, name, nodes)
         return sub
 
     async def list_path_maps(self, user_id: int) -> list[dict[str, Any]]:

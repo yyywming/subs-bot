@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bot  # noqa: E402
 
+def json_bytes(payload) -> bytes:
+    if isinstance(payload, Exception):
+        raise payload
+    return json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
+
+
 TARGET = "https://bot.example/sub/secret-token/clash"
 LOCAL_PREFIX = "https://bot.example/s/"
 SHORTENER = {
@@ -26,10 +33,26 @@ SHORTENER = {
 }
 
 
+class FakeContent:
+    def __init__(self, body: bytes, chunk_size: int = 16 * 1024):
+        self.body = body
+        self.chunk_size = chunk_size
+        self.offset = 0
+
+    async def read(self, size: int) -> bytes:
+        size = min(size, self.chunk_size)
+        chunk = self.body[self.offset:self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+
 class FakeResponse:
     def __init__(self, status: int, payload):
         self.status = status
         self._payload = payload
+        self._body = b"not json" if isinstance(payload, Exception) else json_bytes(payload)
+        self.content_length = len(self._body)
+        self.content = FakeContent(self._body)
 
     async def __aenter__(self):
         return self
@@ -37,10 +60,6 @@ class FakeResponse:
     async def __aexit__(self, *_exc):
         return False
 
-    async def json(self, content_type=None):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
 
 
 class FakeSession:
@@ -91,6 +110,29 @@ async def test_failures_fall_back_to_working_local_link():
     for label, outcome in outcomes.items():
         short, _ = await shorten_with(outcome)
         assert await resolves_to_target(short), label
+
+
+async def test_oversized_success_response_falls_back_locally():
+    body = b"{" + b" " * bot.MAX_SHORTLINK_RESPONSE_BYTES + b"}"
+    short, session = await shorten_with(FakeResponse(201, body))
+    assert await resolves_to_target(short)
+    assert session.requests
+async def test_chunked_response_is_read_to_completion():
+    payload = {"ok": True, "data": {"short_url": "https://s.example/Chunked"}}
+    response = FakeResponse(201, payload)
+    response.content = FakeContent(response._body, chunk_size=3)
+    response.content_length = None
+    short, _ = await shorten_with(response)
+    assert short == "https://s.example/Chunked"
+
+
+async def test_chunked_oversized_response_falls_back_locally():
+    body = b"{" + b" " * bot.MAX_SHORTLINK_RESPONSE_BYTES + b"}"
+    response = FakeResponse(201, body)
+    response.content = FakeContent(body, chunk_size=4096)
+    response.content_length = None
+    short, _ = await shorten_with(response)
+    assert await resolves_to_target(short)
 
 
 async def test_unconfigured_or_plaintext_api_never_calls_out():

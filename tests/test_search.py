@@ -197,6 +197,43 @@ class SearchFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["iepl"], {int(s_ss["id"])})
         self.assertEqual(res["jp.nodes.example"], {int(s_hy2["id"])})
 
+    async def test_more_than_eight_node_terms_are_all_matched(self) -> None:
+        terms = [f"node-term-{i}" for i in range(1, 11)]
+        matching = await self._seed_sub(
+            1,
+            "LongNodeQuery",
+            "https://long-node.example.com/sub",
+            [{"name": " ".join(terms), "type": "vless", "server": "long-node.example.com", "port": 443}],
+        )
+        await self._seed_sub(
+            1,
+            "MissingNinth",
+            "https://missing-ninth.example.com/sub",
+            [{"name": " ".join(terms[:8]), "type": "vless", "server": "missing-ninth.example.com", "port": 443}],
+        )
+
+        node_hits = await B.store.search_sub_node_matches(1, terms)
+        self.assertEqual(set(node_hits), set(terms))
+        self.assertEqual(node_hits[terms[8]], {int(matching["id"])})
+        self.assertEqual(node_hits[terms[9]], {int(matching["id"])})
+
+        hits = await B.search_subs(1, " ".join(terms))
+        self.assertEqual([int(s["id"]) for _, s, _ in hits], [int(matching["id"])])
+        self.assertTrue(hits[0][2])
+
+        answers: list[list] = []
+
+        async def _answer(results, **_kw):
+            answers.append(list(results))
+
+        iq_user = NS(id=1, first_name="Tester")
+        iq_upd = NS(
+            effective_user=iq_user,
+            inline_query=NS(from_user=iq_user, query=" ".join(terms), answer=AsyncMock(side_effect=_answer)),
+        )
+        await B.on_inline_query(iq_upd, self._ctx())
+        self.assertEqual([r.id for r in answers[-1]], [f"s{int(matching['id'])}"])
+
     async def test_multi_term_exclude_status_and_soft_alias(self) -> None:
         now = int(time.time())
         s_valid = await self._seed_sub(

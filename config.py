@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _load_dotenv(path: Path) -> None:
@@ -59,12 +61,34 @@ def parse_user_id_set(raw: str) -> set[int]:
     return found
 
 
-def resolve_admin_ids(allowed_ids: set[int], admin_raw: str | None) -> set[int]:
-    """未设置 ADMIN_USER_IDS 时管理员等于白名单；显式设置（含空字符串）按原文解析。"""
-    if admin_raw is None:
-        return set(allowed_ids)
-    return parse_user_id_set(admin_raw)
+def _loopback_ip(host: str) -> str | None:
+    # 不按 DNS 解析结果放行主机名；监听时直接使用校验过的 IP。
+    if host.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return None
+    return str(address) if address.is_loopback else None
 
+
+def _public_base_url(raw: str) -> str:
+    base = raw.strip().rstrip("/")
+    error = "PUBLIC_BASE_URL 须为有效的 HTTP(S) 基址，不含凭据、查询参数或片段"
+    try:
+        url = urlsplit(base)
+        host = url.hostname
+        port = url.port
+    except ValueError:
+        raise SystemExit(error) from None
+    if (
+        url.scheme not in {"http", "https"} or not host or port == 0
+        or url.username is not None or any(c.isspace() or c in "\\?#" for c in base)
+    ):
+        raise SystemExit(error)
+    if url.scheme == "http" and _loopback_ip(host) is None:
+        raise SystemExit("非回环 PUBLIC_BASE_URL 必须使用 HTTPS，请通过反向代理提供服务")
+    return url.geturl()
 
 
 ROOT = Path(__file__).resolve().parent
@@ -80,13 +104,15 @@ SHORTLINK_API_URL = os.environ.get("SHORTLINK_API_URL", "").strip()
 SHORTLINK_TOKEN = os.environ.get("SHORTLINK_TOKEN", "").strip()
 SHORTLINK_DOMAIN = os.environ.get("SHORTLINK_DOMAIN", "").strip().lower()
 ALLOWED_USER_IDS = parse_user_id_set(os.environ.get("ALLOWED_USER_IDS", ""))
-# 不把第一个使用者提升为管理员。管理员集合为空时，Bot 内授权管理关闭。
-ADMIN_USER_IDS = resolve_admin_ids(ALLOWED_USER_IDS, os.environ.get("ADMIN_USER_IDS"))
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8787").rstrip("/")
-HTTP_HOST = os.environ.get("HTTP_HOST", "127.0.0.1")
+ADMIN_USER_IDS = parse_user_id_set(os.environ.get("ADMIN_USER_IDS", ""))
+# 反代提供 HTTPS 不会给 aiohttp 的明文监听端口加密。
+HTTP_HOST = _loopback_ip(os.environ.get("HTTP_HOST", "127.0.0.1").strip())
+if HTTP_HOST is None:
+    raise SystemExit("HTTP_HOST 只能监听回环地址（127.0.0.1、::1 或 localhost），对外访问请使用 HTTPS 反向代理")
+PUBLIC_BASE_URL = _public_base_url(os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8787"))
 HTTP_PORT = _env_int("HTTP_PORT", 8787, 1, 65535)
-DATA_DIR = Path(os.environ.get("DATA_DIR", str(ROOT / "data")))
-DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "subs.db")))
+DATA_DIR = Path(os.environ.get("DATA_DIR") or str(ROOT / "data"))
+DB_PATH = Path(os.environ.get("DB_PATH") or str(DATA_DIR / "subs.db"))
 MAX_DOCUMENT_BYTES = _env_int("MAX_DOCUMENT_BYTES", 10 * 1024 * 1024, 1, 50 * 1024 * 1024)
 MAX_IMPORTED_NODES = _env_int("MAX_IMPORTED_NODES", 500, 1, 5000)
 MAX_IMPORTED_SUBSCRIPTIONS = _env_int("MAX_IMPORTED_SUBSCRIPTIONS", 20, 1, 100)

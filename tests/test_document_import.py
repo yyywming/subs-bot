@@ -21,6 +21,15 @@ from db import Store, nodes_of
 URI='vless://11111111-1111-1111-1111-111111111111@example.invalid:443#中文节点'
 YAML='"proxies":\n - {name: yaml-node, type: trojan, server: example.invalid, port: 443, password: secret, sni: tls.invalid}\n'.replace('\\n','\n')
 
+
+def yaml_alias_bomb(proxies=200, pad_size=2048):
+    pad = 'A' * pad_size
+    lines = ['proxies:']
+    for i in range(proxies):
+        value = f'&pad "{pad}"' if i == 0 else '*pad'
+        lines.append(f'  - {{name: n{i}, type: ss, server: s{i}.example, port: 443, pad: {value}}}')
+    return '\n'.join(lines)
+
 class Message:
     def __init__(self,filename,data):
         self.document=NS(file_name=filename,file_size=len(data),file_id='fixture')
@@ -97,6 +106,23 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         before=await B.store.list_subs(1)
         await self.upload('safe.yaml',b'proxies: [unterminated')
         self.assertEqual(await B.store.list_subs(1),before)
+    async def test_yaml_alias_bomb_rejected_and_preserves_existing(self):
+        await self.upload('safe.yaml',YAML.encode())
+        before=await B.store.list_subs(1)
+        update,_=await self.upload('bomb.yaml',yaml_alias_bomb().encode())
+        self.assertTrue(any('YAML' in text and ('过大' in text or '拒绝' in text) for text in update.effective_message.replies))
+        self.assertEqual(await B.store.list_subs(1),before)
+    async def test_small_yaml_alias_still_imports(self):
+        small=(
+            'proxies:\n'
+            '  - {name: alias-a, type: ss, server: a.example, port: 443, pad: &pad "hello"}\n'
+            '  - {name: alias-b, type: ss, server: b.example, port: 443, pad: *pad}\n'
+        )
+        await self.upload('small.yaml',small.encode())
+        row=(await B.store.list_subs(1))[0]
+        nodes=nodes_of(row)
+        self.assertEqual([n['name'] for n in nodes],['alias-a','alias-b'])
+        self.assertEqual([n['pad'] for n in nodes],['hello','hello'])
     async def test_mixed_txt_preserves_url_subscription_import(self):
         async def fetched(url):
             return [{'name':'remote-node','type':'trojan','server':'remote.invalid','port':443,'password':'p'}],{},None

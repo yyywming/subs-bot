@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from convert import (  # noqa: E402
+    SubscriptionParseError,
     decode_subscription_bytes,
     fetch_subscription,
     parse_nodes_from_text,
@@ -101,6 +102,15 @@ SINGLE_QUOTED_YAML = """
 
 def _without_share(node: dict) -> dict:
     return {key: value for key, value in node.items() if key != "share"}
+
+
+def _yaml_alias_bomb(proxies: int = 200, pad_size: int = 2048) -> str:
+    pad = "A" * pad_size
+    lines = ["proxies:"]
+    for i in range(proxies):
+        value = f'&pad "{pad}"' if i == 0 else "*pad"
+        lines.append(f"  - {{name: n{i}, type: ss, server: s{i}.example, port: 443, pad: {value}}}")
+    return "\n".join(lines)
 
 
 def _wrap_base64(text: str) -> str:
@@ -376,6 +386,40 @@ class SubscriptionFormatTests(unittest.TestCase):
         self.assertIs(japan["udp"], True)
         self.assertEqual(japan["network"], "grpc")
         self.assertEqual(japan["grpc-opts"], {"grpc-service-name": "GunService"})
+
+    def test_yaml_alias_bomb_is_rejected(self):
+        bomb = _yaml_alias_bomb()
+        with self.assertRaises(SubscriptionParseError):
+            parse_nodes_from_text(bomb)
+        with self.assertRaises(SubscriptionParseError):
+            parse_nodes_from_text(_wrap_base64(bomb))
+
+    def test_small_yaml_alias_is_still_accepted(self):
+        text = (
+            "proxies:\n"
+            '  - {name: alias-a, type: ss, server: a.example, port: 443, pad: &pad "hello"}\n'
+            "  - {name: alias-b, type: ss, server: b.example, port: 443, pad: *pad}\n"
+        )
+        nodes = parse_nodes_from_text(text)
+        self.assertEqual([node["name"] for node in nodes], ["alias-a", "alias-b"])
+        self.assertEqual([node["pad"] for node in nodes], ["hello", "hello"])
+
+    def test_parse_nodes_max_nodes_caps_structured_and_uri_inputs(self):
+        text = (
+            "proxies:\n"
+            "  - {name: one, type: ss, server: a.example, port: 443}\n"
+            "  - {name: two, type: ss, server: b.example, port: 443}\n"
+            "  - {name: three, type: ss, server: c.example, port: 443}\n"
+        )
+        self.assertEqual([node["name"] for node in parse_nodes_from_text(text, max_nodes=2)], ["one", "two"])
+        uris = "\n".join(VLESS.replace("中文节点", name) for name in ("one", "two", "three"))
+        self.assertEqual([node["name"] for node in parse_nodes_from_text(uris, max_nodes=2)], ["one", "two"])
+
+    def test_fetch_rejects_yaml_alias_bomb(self):
+        nodes, _meta, error = asyncio.run(_fetch(_yaml_alias_bomb().encode(), "utf-8"))
+        self.assertEqual(nodes, [])
+        self.assertIn("YAML", error or "")
+        self.assertIn("过大", error or "")
 
     def test_metadata_rules_and_broken_yaml_do_not_invent_nodes(self):
         self.assertEqual(parse_nodes_from_text(""), [])
