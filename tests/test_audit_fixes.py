@@ -43,6 +43,7 @@ from convert import (  # noqa: E402
     parse_share_link,
     parse_subscription_headers,
     to_clash,
+    to_qx,
     to_singbox,
     to_surge,
 )
@@ -123,6 +124,64 @@ class ConvertFixTests(unittest.TestCase):
         self.assertIn("# VL (Surge 不支持 VLESS): vless://", out)
         self.assertIn("HK 01 x = ss, 1.1.1.1, 8388", out)
         self.assertIn("Proxy = select, HK 01 x", out)
+
+    def test_surge_and_qx_sanitize_injected_proxy_fields(self) -> None:
+        nodes = [
+            {
+                "name": "SS,evil=name",
+                "type": "ss",
+                "server": "1.2.3.4\n[Rule]\nFINAL,DIRECT",
+                "port": "443, injected=1",
+                "cipher": "aes-256-gcm\nINJECTED",
+                "password": "p\nProxy = select, HACK",
+            },
+            {
+                "name": "Trojan",
+                "type": "trojan",
+                "server": "t.example.com",
+                "port": 443,
+                "sni": "sni.example.com, injected=1",
+                "password": "p\nINJECTED",
+            },
+            {
+                "name": "VMess",
+                "type": "vmess",
+                "server": "v.example.com",
+                "port": 443,
+                "uuid": "u\nINJECTED",
+                "network": "ws",
+                "ws-opts": {"path": "/ws\nINJECTED"},
+            },
+            {
+                "name": "VLESS",
+                "type": "vless",
+                "server": "vl.example.com",
+                "port": 443,
+                "share": "vless://u@vl.example.com:443#x\nINJECTED = ss, 9.9.9.9, 443",
+            },
+            {
+                "name": "QXBadShare",
+                "type": "ss",
+                "server": "q.example.com",
+                "port": 443,
+                "share": "ss://abc\nINJECTED",
+            },
+        ]
+        surge = to_surge(nodes)
+        qx = to_qx(nodes)
+        surge_lines = surge.splitlines()
+        qx_lines = qx.splitlines()
+
+        self.assertEqual(surge_lines.count("[Rule]"), 1)
+        self.assertEqual(surge_lines.count("[Proxy Group]"), 1)
+        self.assertEqual(sum(1 for line in surge_lines if line.startswith("Proxy = select, ")), 1)
+        self.assertFalse(any(line.startswith("INJECTED") for line in surge_lines + qx_lines))
+        self.assertFalse(any(line.startswith("FINAL,DIRECT") for line in surge_lines))
+        self.assertNotIn("injected=1", surge)
+        self.assertNotIn("injected=1", qx)
+        self.assertNotIn("ss://abc", qx)
+        self.assertIn("SS evil name = ss,", surge)
+        self.assertIn("shadowsocks=q.example.com:443", qx)
 
     def test_headers_ms_expire_zero_expire_and_inf_traffic(self) -> None:
         ms = parse_subscription_headers({"subscription-userinfo": "upload=1; download=2; total=1073741824; expire=1893456000000"})

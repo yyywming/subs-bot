@@ -1129,10 +1129,31 @@ def to_clash(nodes: list[dict[str, Any]]) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
 
 
+_INI_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029,=]+")
+_INI_LINE_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+")
+
+
+def _ini_safe_value(value: Any) -> str:
+    """Surge/QX 标量字段不能包含换行、控制字符或字段分隔符。"""
+    return _INI_UNSAFE_RE.sub(" ", str(value if value is not None else "")).strip()
+
+
 def _ini_safe_name(name: str) -> str:
     """Surge / QX 以逗号、等号分隔字段，节点名里出现这两个符号会把整行拆坏。"""
-    cleaned = re.sub(r"[,=\r\n]+", " ", name).strip()
-    return cleaned or "node"
+    return _ini_safe_value(name) or "node"
+
+
+def _ini_safe_comment(value: Any) -> str:
+    """注释行只消除换行/控制字符，保留链接里的逗号和等号。"""
+    return _INI_LINE_UNSAFE_RE.sub(" ", str(value if value is not None else "")).strip()
+
+
+def _ini_safe_share(value: Any) -> str:
+    """QX 分享链接必须是单行、无逗号且符合协议格式的 URI。"""
+    text = str(value or "").strip()
+    if not text or "," in text or _INI_LINE_UNSAFE_RE.search(text) or not PROTO_RE.fullmatch(text):
+        return ""
+    return text
 
 
 def to_surge(nodes: list[dict[str, Any]]) -> str:
@@ -1147,20 +1168,22 @@ def to_surge(nodes: list[dict[str, Any]]) -> str:
             typ = "ss"
         elif typ == "hy2":
             typ = "hysteria2"
-        server = n.get("server") or ""
-        port = n.get("port") or n.get("server_port") or ""
+        server = _ini_safe_value(n.get("server"))
+        port = _ini_safe_value(n.get("port") or n.get("server_port"))
         if typ == "ss" and server and port:
             names.append(name)
-            cipher = n.get("cipher") or n.get("method") or "aes-256-gcm"
+            cipher = _ini_safe_value(n.get("cipher") or n.get("method") or "aes-256-gcm")
+            password = _ini_safe_value(n.get("password") or "")
             lines.append(
-                f"{name} = ss, {server}, {port}, encrypt-method={cipher}, password={n.get('password') or ''}"
+                f"{name} = ss, {server}, {port}, encrypt-method={cipher}, password={password}"
             )
         elif typ == "trojan" and server and port:
             names.append(name)
-            sni = n.get("sni") or n.get("servername") or server
+            sni = _ini_safe_value(n.get("sni") or n.get("servername") or server)
             skip = ", skip-cert-verify=true" if n.get("skip-cert-verify") else ""
+            password = _ini_safe_value(n.get("password") or "")
             lines.append(
-                f"{name} = trojan, {server}, {port}, password={n.get('password') or ''}, sni={sni}{skip}"
+                f"{name} = trojan, {server}, {port}, password={password}, sni={sni}{skip}"
             )
         elif typ == "vmess" and server and port:
             names.append(name)
@@ -1169,31 +1192,35 @@ def to_surge(nodes: list[dict[str, Any]]) -> str:
             ws_extra = ""
             ws_opts = n.get("ws-opts") if isinstance(n.get("ws-opts"), dict) else {}
             if n.get("network") == "ws" or ws_opts:
-                ws_path = ws_opts.get("path") or "/"
+                ws_path = _ini_safe_value(ws_opts.get("path") or "/") or "/"
                 ws_extra = f", ws=true, ws-path={ws_path}"
+            uuid = _ini_safe_value(n.get("uuid") or "")
             lines.append(
-                f"{name} = vmess, {server}, {port}, username={n.get('uuid') or ''}, tls={'true' if tls_on else 'false'}{ws_extra}"
+                f"{name} = vmess, {server}, {port}, username={uuid}, tls={'true' if tls_on else 'false'}{ws_extra}"
             )
         elif typ == "vless" and server and port:
             # Surge 不支持 VLESS：写成正式 [Proxy] 行会让整份配置报错，降级为注释保留分享链接
-            share = node_to_share_link(n)
+            share = _ini_safe_comment(node_to_share_link(n))
             if share:
                 lines.append(f"# {name} (Surge 不支持 VLESS): {share}")
         elif typ == "hysteria2" and server and port:
             names.append(name)
-            sni = n.get("sni") or n.get("servername") or server
+            sni = _ini_safe_value(n.get("sni") or n.get("servername") or server)
             skip = ", skip-cert-verify=true" if n.get("skip-cert-verify") else ""
+            password = _ini_safe_value(n.get("password") or "")
             lines.append(
-                f"{name} = hysteria2, {server}, {port}, password={n.get('password') or ''}, sni={sni}{skip}"
+                f"{name} = hysteria2, {server}, {port}, password={password}, sni={sni}{skip}"
             )
         elif typ == "tuic" and server and port:
             names.append(name)
-            sni = n.get("sni") or n.get("servername") or server
+            sni = _ini_safe_value(n.get("sni") or n.get("servername") or server)
+            password = _ini_safe_value(n.get("password") or "")
+            uuid = _ini_safe_value(n.get("uuid") or "")
             lines.append(
-                f"{name} = tuic, {server}, {port}, token={n.get('password') or ''}, uuid={n.get('uuid') or ''}, sni={sni}"
+                f"{name} = tuic, {server}, {port}, token={password}, uuid={uuid}, sni={sni}"
             )
         else:
-            share = node_to_share_link(n)
+            share = _ini_safe_comment(node_to_share_link(n))
             if share:
                 lines.append(f"# {name}: {share}")
     lines += ["", "[Proxy Group]", f"Proxy = select, {', '.join(names) if names else 'DIRECT'}", "", "[Rule]", "FINAL,Proxy"]
@@ -1204,32 +1231,35 @@ def to_qx(nodes: list[dict[str, Any]]) -> str:
     lines = []
     for raw in nodes:
         n = _resolve_temp_node(raw)
-        share = n.get("share")
+        share = _ini_safe_share(n.get("share"))
         if share:
-            lines.append(str(share))
+            lines.append(share)
             continue
         name = _ini_safe_name(str(n.get("name") or "node"))
         typ = str(n.get("type") or "").lower()
         if typ == "shadowsocks":
             typ = "ss"
-        server = n.get("server") or ""
-        port = n.get("port") or n.get("server_port") or ""
+        server = _ini_safe_value(n.get("server"))
+        port = _ini_safe_value(n.get("port") or n.get("server_port"))
         if typ == "ss" and server and port:
-            cipher = n.get("cipher") or n.get("method") or "aes-256-gcm"
+            cipher = _ini_safe_value(n.get("cipher") or n.get("method") or "aes-256-gcm")
+            password = _ini_safe_value(n.get("password") or "")
             lines.append(
-                f"shadowsocks={server}:{port}, method={cipher}, password={n.get('password') or ''}, tag={name}"
+                f"shadowsocks={server}:{port}, method={cipher}, password={password}, tag={name}"
             )
         elif typ == "trojan" and server and port:
-            sni = n.get("sni") or n.get("servername") or server
+            sni = _ini_safe_value(n.get("sni") or n.get("servername") or server)
+            password = _ini_safe_value(n.get("password") or "")
             lines.append(
-                f"trojan={server}:{port}, password={n.get('password') or ''}, over-tls=true, tls-host={sni}, tag={name}"
+                f"trojan={server}:{port}, password={password}, over-tls=true, tls-host={sni}, tag={name}"
             )
         elif typ == "vmess" and server and port:
+            uuid = _ini_safe_value(n.get("uuid") or "")
             lines.append(
-                f"vmess={server}:{port}, method=chacha20-ietf-poly1305, password={n.get('uuid') or ''}, tag={name}"
+                f"vmess={server}:{port}, method=chacha20-ietf-poly1305, password={uuid}, tag={name}"
             )
         else:
-            synthesized = node_to_share_link(n)
+            synthesized = _ini_safe_share(node_to_share_link(n))
             if synthesized:
                 lines.append(synthesized)
     return "\n".join(lines) + ("\n" if lines else "")
