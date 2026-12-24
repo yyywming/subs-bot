@@ -77,24 +77,39 @@
 
 ## 部署
 
+### 首次安装
+
+使用带 systemd 的 Linux，准备 Git、Bash、curl、Python 3.11+ 和对应的 `venv` 模块（Debian 12 可安装 `git curl python3 python3-venv`）。下列命令在 root 的 Bash 中执行。**只在 `/opt/subs-bot` 不存在时安装**；已有实例请按下方步骤升级。脚本会以 shell 方式读取 `.env`，仅使用自己维护的可信配置。
+
 ```bash
-# 1. clone
+set -e
 git clone https://github.com/yyywming/subs-bot.git /opt/subs-bot
 cd /opt/subs-bot
-
-# 2. 配置
-cp .env.example .env
-nano .env   # 必填 BOT_TOKEN, ALLOWED_USER_IDS, PUBLIC_BASE_URL
-# 可选：ADMIN_USER_IDS（独立管理员名单）、GITHUB_TOKEN（提高 /g 搜索 API 限额）
-# 可选：SHORTLINK_API_URL、SHORTLINK_TOKEN、SHORTLINK_DOMAIN（外部短链服务，见下方说明）
-
-# 3. 一键部署（venv + systemd）
-./deploy.sh
-
-# 4. 验证
-curl http://localhost:8787/health
-journalctl -u subs-bot -f
+install -m 600 .env.example .env
+vi .env
 ```
+
+- 必填 `BOT_TOKEN`；把 `BOT_USERNAME` 改成实际用户名。`PUBLIC_BASE_URL` 默认仅供本机使用，对外提供订阅链接时改用 HTTPS 公网地址。
+- `ALLOWED_USER_IDS` 可选，**留空即公开使用**（显式撤销仍有效）；仅供自己使用时填写自己的 Telegram 数字 ID。`ADMIN_USER_IDS` 独立可选，留空关闭 `/auth`，白名单用户不会自动成为管理员。
+- `GITHUB_TOKEN` 仅用于提高 `/g` 搜索限额；外部短链配置见下文。
+
+```bash
+cd /opt/subs-bot && ./deploy.sh
+```
+
+脚本会执行 `git pull --ff-only`，创建或更新 `.venv`、安装 `requirements.txt`，配置服务用户及数据目录，将 `subs-bot.service` 按实际路径写入 `/etc/systemd/system/`，执行 `daemon-reload`、启用并重启服务，最后检查健康状态。自定义 unit 请用 `systemctl edit subs-bot` 管理覆盖项，不要直接改生成的文件。
+
+### 验证安装或升级
+
+```bash
+systemctl is-active subs-bot
+curl -fsS --max-time 3 http://127.0.0.1:8787/health
+journalctl -u subs-bot -n 40 --no-pager
+```
+
+确认输出 `active`、健康请求成功、日志无反复重启。端口按 `.env` 的 `HTTP_PORT` 调整；脚本的自动检查固定访问 `127.0.0.1`，以下示例使用默认 IPv4 监听。
+
+### 监听、存储与短链
 
 - Bot 只监听回环地址，默认 `HTTP_HOST=127.0.0.1`、`HTTP_PORT=8787`；也可使用 `::1` 或 `localhost`（按 `127.0.0.1` 监听）。`0.0.0.0`、`::` 和局域网地址会被拒绝，即使公开链接使用 HTTPS。
 - `DATA_DIR` 必须位于安装目录的专用 `data/` 子目录。独立设置 `DB_PATH` 时，部署只授权 SQLite 文件所在目录；目录必须已存在且已允许 `subs-bot` 写入。SQLite 数据库请勿放在 `/home`、`/root`、`/tmp`、`/var/tmp` 或 `/run`（服务沙箱屏蔽或目录不持久）。
@@ -103,16 +118,70 @@ journalctl -u subs-bot -f
 
 - 外部短链接口响应体限制为 64 KiB；超限、解析失败或返回非配置域名时，Bot 回退到本地 `/s/` 短链。
 
-## 迁移数据
+### 升级与回滚
 
-订阅和动态授权均存放在 SQLite 中。先停止旧服务，再复制数据库，避免遗漏 WAL 中未合并的写入；迁移到新实例时保留 `.env` 中的管理员配置。
+以下适用于默认路径、独立 Git 克隆、跟踪 `origin/main` 的 `main` 分支，数据库位于 `data/`，目录内没有额外挂载点。先确认 `git status` 干净、磁盘能容纳完整副本。**外部 `DB_PATH` 需在停服后另行备份数据库及其 `-wal`、`-shm` 等伴随文件**；回滚也要成套恢复，不能混用新旧文件。备份含密钥和用户数据，不要上传到仓库。
 
 ```bash
-# 旧机器
+set -e
+cd /opt/subs-bot
+test "$(git branch --show-current)" = main
+test "$(git rev-parse --abbrev-ref '@{upstream}')" = origin/main
+test -z "$(git status --porcelain)"
+test -f .env && test -d data || exit 1
+backup=$(mktemp -d /opt/subs-backup.XXXXXXXX)
+echo "记下回滚目录：$backup"
 systemctl stop subs-bot
-scp /opt/subs-bot/data/subs.db 新机器:/opt/subs-bot/data/
+cp -a /opt/subs-bot "$backup/app"
+cp -a /etc/systemd/system/subs-bot.service "$backup/unit"
+git pull --ff-only
+git diff --no-index --stat "$backup/app/.env.example" .env.example || test "$?" = 1
+```
+
+对照新的 `.env.example` 手动补齐 `.env`，**不要用模板覆盖原配置**。如需 `/auth`，单独设置 `ADMIN_USER_IDS`。然后运行升级后的脚本同步依赖和服务模板（会再次快进拉取，适用于跟随 main 的部署），按上方步骤验证；不要仅 `git pull` 后重启。任一步失败先停止操作，确认备份完整再回滚。
+
+```bash
+cd /opt/subs-bot && ./deploy.sh
+```
+
+回滚会恢复备份时的代码、虚拟环境、配置、数据和服务模板。新版本运行后产生的写入保留在 `failed` 副本，不会自动合并。使用上方记录的 `backup` 变量（切换终端后先重新赋值），**不要再运行会拉取新代码的 `deploy.sh`**。
+
+```bash
+set -e
+cd /opt
+test -f "${backup:?}/app/.env"
+test -f "$backup/unit"
+test ! -e "$backup/failed"
+systemctl stop subs-bot
+mv -T /opt/subs-bot "$backup/failed"
+cp -a "$backup/app" /opt/subs-bot
+install -m 644 "$backup/unit" /etc/systemd/system/subs-bot.service
+systemctl daemon-reload
 systemctl start subs-bot
 ```
+
+再次执行健康检查。跨机迁移时，先停止两端服务，将完整 `data/` 和 `.env` 安全传到新机的独立暂存目录，确认目标无旧数据并核对服务账号权限后再放入安装目录。不要同时运行两个使用相同 Bot Token 的实例。
+
+## 离线回归与发布
+
+在没有 `.env` 和生产数据的干净 Linux 检出中，使用 Python 3.11。首次安装依赖需要访问包源或本地缓存；测试使用测试配置，不需要 Telegram、真实凭据或运行中的 systemd 服务。
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+bash -n deploy.sh
+python -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+[GitHub Actions](.github/workflows/ci.yml) 在分支推送和 PR 上运行上述检查，发现零项测试也会失败。维护者先确认目标提交通过 CI，再在该提交上手动创建并推送稳定版标签。以首次发布 `v1.0.0` 为例：
+
+```bash
+git tag -a v1.0.0 -m 'Release v1.0.0'
+git push origin refs/tags/v1.0.0
+```
+
+只有新建并推送 `v主版本.次版本.补丁版本` 格式的标签（三段均为数字，如 `v1.0.0`、`v1.0.1`），且该次回归通过后，才会创建带自动说明的 GitHub Release。分支、PR、预发布标签（如 `v1.0.1-rc.1`）以及更新或删除标签都不会发布。只有发布任务拥有仓库内容写权限，不会部署服务器。
 
 ## 文件说明
 
@@ -135,7 +204,4 @@ systemctl restart subs-bot
 
 # 看日志
 journalctl -u subs-bot -f
-
-# 更新代码
-cd /opt/subs-bot && git pull && systemctl restart subs-bot
 ```
