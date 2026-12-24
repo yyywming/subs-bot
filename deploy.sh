@@ -42,7 +42,8 @@ if [ ! -f "${INSTALL_DIR}/.env" ]; then
     echo ">>> copying .env.example -> .env"
     cp .env.example .env
     chmod 600 .env
-    echo "  !! Edit .env: set BOT_TOKEN, ALLOWED_USER_IDS, PUBLIC_BASE_URL"
+    echo "  !! Edit .env: set BOT_TOKEN and check PUBLIC_BASE_URL"
+    echo "  !! Optional: empty ALLOWED_USER_IDS allows public use; empty ADMIN_USER_IDS disables /auth"
     echo "  !! Then re-run: ./deploy.sh"
     exit 0
 fi
