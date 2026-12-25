@@ -1434,13 +1434,21 @@ def format_expire(ts: int | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def remain_text(ts: int | None) -> str:
+def remain_text(ts: int | None, *, now: int | None = None) -> str:
     if not ts:
         return "长期有效"
-    now = int(datetime.now(tz=timezone.utc).timestamp())
+    if now is None:
+        now = int(datetime.now(tz=timezone.utc).timestamp())
     delta = ts - now
     if delta < 0:
         return "已过期"
-    days = delta // 86400
-    hours = (delta % 86400) // 3600
-    return f"{days}天{hours}小时"
+    if delta < 60:
+        return "不足1分钟"
+    days, seconds = divmod(delta, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    if days:
+        return f"{days}天{hours}小时"
+    minutes = seconds // 60
+    if not hours:
+        return f"{minutes}分钟"
+    return f"{hours}小时{minutes}分钟" if minutes else f"{hours}小时"

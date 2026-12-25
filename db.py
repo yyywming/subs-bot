@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import secrets
 import time
+from collections.abc import Collection, Iterator
 from contextlib import asynccontextmanager
+from itertools import islice
 from typing import Any, AsyncIterator
 
 import aiosqlite
@@ -23,13 +26,13 @@ _BACKFILL_FLAG = "node_count_backfilled_v1"
 # 节点数由维护型 node_count 列给出，不再靠解析 JSON。
 _META_COLS = (
     "id, user_id, name, url, token, expire_at, traffic_used, "
-    "traffic_total, node_count, last_error, created_at, updated_at"
+    "traffic_total, node_count, last_error, created_at, updated_at, group_id"
 )
 
 # 回收站列表同理：只显示名字，没必要把已删订阅的节点也拖出来
 _DELETED_META_COLS = (
     "id, user_id, name, url, token, expire_at, traffic_used, "
-    "traffic_total, node_count, last_error, created_at, deleted_at"
+    "traffic_total, node_count, last_error, created_at, deleted_at, group_id"
 )
 
 
@@ -42,6 +45,12 @@ def _normalize_subscription_url(url: str) -> str:
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS subscription_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    UNIQUE(user_id, name)
+);
 CREATE TABLE IF NOT EXISTS subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -55,7 +64,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     node_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    group_id INTEGER REFERENCES subscription_groups(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS path_maps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,7 +100,8 @@ CREATE TABLE IF NOT EXISTS deleted_subs (
     node_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at INTEGER NOT NULL,
-    deleted_at INTEGER NOT NULL
+    deleted_at INTEGER NOT NULL,
+    group_id INTEGER REFERENCES subscription_groups(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -123,6 +134,15 @@ CREATE TABLE IF NOT EXISTS auth_overrides (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_alert_settings (
+    user_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    expire_days INTEGER,
+    traffic_gb REAL,
+    cooldown_hours INTEGER,
+    notify_failed INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_deleted_subs_user_deleted ON deleted_subs(user_id, deleted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_path_maps_user_id ON path_maps(user_id, id);
@@ -142,6 +162,56 @@ def _count_nodes_json(raw: str | None) -> int:
     return len(data) if isinstance(data, list) else 0
 
 
+_UNSET: Any = object()
+
+
+def _ascii_lower(text: str) -> str:
+    """与 SQLite COLLATE NOCASE 完全等价：仅折叠 ASCII A-Z。"""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in text)
+
+
+def validate_group_name(name: str) -> str:
+    """校验并标准化分组名：1–32 个可显示字符，不能使用保留筛选名。"""
+    clean = str(name or "").strip()
+    if not 1 <= len(clean) <= 32 or not clean.isprintable() or clean in ("未分组", "全部订阅"):
+        raise ValueError("组名须为 1–32 个可显示字符，不能使用“未分组”或“全部订阅”。")
+    return clean
+
+
+def _validate_alert_fields(
+    *,
+    enabled: bool,
+    expire_days: int | None,
+    traffic_gb: float | None,
+    cooldown_hours: int | None,
+    notify_failed: bool,
+) -> tuple[int, int | None, float | None, int | None, int]:
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled 必须为布尔值")
+    if not isinstance(notify_failed, bool):
+        raise ValueError("notify_failed 必须为布尔值")
+    if expire_days is not None:
+        if isinstance(expire_days, bool) or not isinstance(expire_days, int) or not 1 <= expire_days <= 365:
+            raise ValueError("临期提醒天数须为 1–365 的整数。")
+    if traffic_gb is not None:
+        if isinstance(traffic_gb, bool) or not isinstance(traffic_gb, (int, float)):
+            raise ValueError("流量提醒阈值须为 0–500 的数字。")
+        tval = float(traffic_gb)
+        if not math.isfinite(tval) or not 0.0 <= tval <= 500.0:
+            raise ValueError("流量提醒阈值须在 0–500 GB 之间（0 表示关闭）。")
+        traffic_gb = round(tval, 2)
+    if cooldown_hours is not None:
+        if isinstance(cooldown_hours, bool) or not isinstance(cooldown_hours, int) or not 1 <= cooldown_hours <= 168:
+            raise ValueError("提醒冷却间隔须为 1–168 小时。")
+    return (
+        1 if enabled else 0,
+        expire_days,
+        traffic_gb,
+        cooldown_hours,
+        1 if notify_failed else 0,
+    )
+
+
 def _require_tg_user_id(user_id: int) -> int:
     """拒绝无法放进 SQLite INTEGER（有符号 int64）的 id。"""
     if isinstance(user_id, bool) or not isinstance(user_id, int):
@@ -149,6 +219,32 @@ def _require_tg_user_id(user_id: int) -> int:
     if user_id <= 0 or user_id > TG_USER_ID_MAX:
         raise ValueError("user_id out of Telegram int64 range")
     return user_id
+
+
+@asynccontextmanager
+async def _write_transaction(db: aiosqlite.Connection) -> AsyncIterator[None]:
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+
+
+def _selection_filters(
+    user_id: int, sub_ids: Collection[int], source_group: int | None
+) -> Iterator[tuple[str, tuple]]:
+    """None 表示全部，0 表示未分组。分块避免旧 SQLite 的 999 参数限制。"""
+    where = "user_id=?"
+    params = (user_id,)
+    if source_group is not None:
+        where += " AND group_id IS ?"
+        params += (source_group or None,)
+    pending = iter(sub_ids)
+    while chunk := tuple(islice(pending, 500)):
+        marks = ",".join("?" for _ in chunk)
+        yield f"{where} AND id IN ({marks})", params + chunk
 
 
 class Store:
@@ -188,6 +284,7 @@ class Store:
             return
         db = await aiosqlite.connect(self.path)
         db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys=ON")
         await db.executescript(SCHEMA)
         # 查询索引只加速身份查找；保留历史重复行，避免使其现有 Token/短链失效。
         await db.execute(
@@ -198,16 +295,23 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_subscriptions_uploaded_name "
             "ON subscriptions(user_id, name) WHERE url LIKE 'uploaded://%'"
         )
-        # 安全迁移：为现有数据库补全后加的列（列已存在时抛错属正常）
-        for table, col, decl in (
-            ("shares", "inline_message_id", "TEXT"),
-            ("subscriptions", "node_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleted_subs", "node_count", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            try:
-                await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-            except Exception:
-                pass
+        # 先检查列再迁移；加列不改历史订阅、Token 和节点数据。
+        async with _write_transaction(db):
+            for table in ("shares", "subscriptions", "deleted_subs"):
+                cur = await db.execute(f"PRAGMA table_info({table})")
+                columns = {row["name"] for row in await cur.fetchall()}
+                if table == "shares":
+                    if "inline_message_id" not in columns:
+                        await db.execute("ALTER TABLE shares ADD COLUMN inline_message_id TEXT")
+                    continue
+                if "node_count" not in columns:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN node_count INTEGER NOT NULL DEFAULT 0")
+                if "group_id" not in columns:
+                    await db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN group_id INTEGER "
+                        "REFERENCES subscription_groups(id) ON DELETE SET NULL"
+                    )
+                await db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_group ON {table}(group_id,user_id)")
         # WAL 让读写不再互相阻塞；NORMAL 省掉每次提交的 fsync 往返
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA synchronous=NORMAL")
@@ -582,31 +686,85 @@ class Store:
             await db.commit()
         return await self.get_sub(user_id, sub_id)
 
-    async def delete_sub(self, user_id: int, sub_id: int) -> bool:
-        """软删除：整行搬进 deleted_subs。
-
-        旧实现先 get_sub() 把整行（含几十 MB 的 nodes_json）读进 Python，再原样
-        INSERT 回去，等于让巨型 payload 在进程内跑一趟往返。改成 INSERT..SELECT，
-        数据全程留在 SQLite 内部。
-        """
-        now = int(time.time())
+    async def list_groups(self, user_id: int) -> dict[int, str]:
         async with self.connection() as db:
             cur = await db.execute(
-                """INSERT INTO deleted_subs
-                (user_id,name,url,token,expire_at,traffic_used,traffic_total,
-                 nodes_json,node_count,last_error,created_at,deleted_at)
-                SELECT user_id,name,url,token,expire_at,traffic_used,traffic_total,
-                       nodes_json,node_count,last_error,created_at,?
-                FROM subscriptions WHERE user_id=? AND id=?""",
-                (now, user_id, sub_id),
+                "SELECT id,name FROM subscription_groups WHERE user_id=? ORDER BY id", (user_id,)
             )
-            if cur.rowcount <= 0:
-                return False
+            return {row["id"]: row["name"] for row in await cur.fetchall()}
+
+    async def save_group(self, user_id: int, name: str, group_id: int | None = None) -> int:
+        """新建或重命名个人分组，保留系统筛选名称。"""
+        _require_tg_user_id(user_id)
+        name = validate_group_name(name)
+        async with self.connection() as db, _write_transaction(db):
+            if group_id is None:
+                cur = await db.execute(
+                    "INSERT INTO subscription_groups(user_id,name) VALUES(?,?) "
+                    "ON CONFLICT(user_id,name) DO NOTHING", (user_id, name)
+                )
+                if not cur.rowcount:
+                    raise ValueError("已存在同名分组。")
+                return int(cur.lastrowid)
             cur = await db.execute(
-                "DELETE FROM subscriptions WHERE user_id=? AND id=?", (user_id, sub_id)
+                "UPDATE OR IGNORE subscription_groups SET name=? WHERE user_id=? AND id=?",
+                (name, user_id, group_id),
             )
-            await db.commit()
+            if not cur.rowcount:
+                raise ValueError("分组不存在或已存在同名分组。")
+            return group_id
+
+    async def dissolve_group(self, user_id: int, group_id: int) -> bool:
+        # ON DELETE SET NULL 同时处理活跃订阅和回收站，不删除任何订阅。
+        async with self.connection() as db, _write_transaction(db):
+            cur = await db.execute(
+                "DELETE FROM subscription_groups WHERE user_id=? AND id=?", (user_id, group_id)
+            )
             return cur.rowcount > 0
+
+    async def move_subs(
+        self, user_id: int, sub_ids: Collection[int], group_id: int | None, *, source_group: int | None = None
+    ) -> int:
+        """仅移动仍属于原筛选范围的行；目标为 None 表示移回未分组。"""
+        moved = 0
+        async with self.connection() as db, _write_transaction(db):
+            if group_id is not None:
+                cur = await db.execute(
+                    "SELECT 1 FROM subscription_groups WHERE user_id=? AND id=?", (user_id, group_id)
+                )
+                if not await cur.fetchone():
+                    raise ValueError("目标分组不存在，请重新选择。")
+            for where, params in _selection_filters(user_id, sub_ids, source_group):
+                cur = await db.execute(
+                    f"UPDATE subscriptions SET group_id=? WHERE {where} AND group_id IS NOT ?",
+                    (group_id, *params, group_id),
+                )
+                moved += cur.rowcount
+        return moved
+
+    async def delete_sub(self, user_id: int, sub_id: int) -> bool:
+        return bool(await self.delete_subs(user_id, (sub_id,)))
+
+    async def delete_subs(
+        self, user_id: int, sub_ids: Collection[int], *, source_group: int | None = None
+    ) -> int:
+        """整批软删除。节点留在 SQLite 内，任一批次出错时回滚全部。"""
+        now = int(time.time())
+        deleted = 0
+        async with self.connection() as db, _write_transaction(db):
+            for where, params in _selection_filters(user_id, sub_ids, source_group):
+                await db.execute(
+                    f"""INSERT INTO deleted_subs
+                    (user_id,name,url,token,expire_at,traffic_used,traffic_total,
+                     nodes_json,node_count,last_error,created_at,group_id,deleted_at)
+                    SELECT user_id,name,url,token,expire_at,traffic_used,traffic_total,
+                           nodes_json,node_count,last_error,created_at,group_id,?
+                    FROM subscriptions WHERE {where}""",
+                    (now, *params),
+                )
+                cur = await db.execute(f"DELETE FROM subscriptions WHERE {where}", params)
+                deleted += cur.rowcount
+        return deleted
 
     async def list_deleted(self, user_id: int, days: int = 30) -> list[dict[str, Any]]:
         """回收站列表，瘦查询（不含 nodes_json）。
@@ -630,11 +788,11 @@ class Store:
         """
         now = int(time.time())
         fallback_token = secrets.token_urlsafe(12)
-        async with self.connection() as db:
+        async with self.connection() as db, _write_transaction(db):
             cur = await db.execute(
                 """INSERT INTO subscriptions
                 (user_id,name,url,token,expire_at,traffic_used,traffic_total,
-                 nodes_json,node_count,last_error,created_at,updated_at)
+                 nodes_json,node_count,last_error,created_at,group_id,updated_at)
                 SELECT user_id,name,url,
                        CASE
                            WHEN token IS NULL OR token = ''
@@ -643,7 +801,7 @@ class Store:
                            ELSE token
                        END,
                        expire_at,traffic_used,traffic_total,
-                       nodes_json,node_count,last_error,created_at,?
+                       nodes_json,node_count,last_error,created_at,group_id,?
                 FROM deleted_subs WHERE user_id=? AND id=?""",
                 (fallback_token, now, user_id, deleted_id),
             )
@@ -653,7 +811,6 @@ class Store:
             # 依赖"最后一条就是刚恢复的"这个并不成立的假设。
             new_id = int(cur.lastrowid)
             await db.execute("DELETE FROM deleted_subs WHERE id=?", (deleted_id,))
-            await db.commit()
         return await self.get_sub_meta(user_id, new_id)
 
     async def restore_all_deleted(self, user_id: int, days: int = 30) -> int:
@@ -978,6 +1135,402 @@ class Store:
                 (int(row["user_id"]), int(row["allowed"]) != 0)
                 for row in await cur.fetchall()
             ]
+
+    async def get_alert_settings(self, user_id: int) -> dict[str, Any] | None:
+        """读取用户的个性化提醒配置；未配置时返回 None（沿用服务端全局默认值）。"""
+        _require_tg_user_id(user_id)
+        async with self.connection() as db:
+            cur = await db.execute(
+                """SELECT enabled, expire_days, traffic_gb, cooldown_hours, notify_failed, updated_at
+                   FROM user_alert_settings WHERE user_id=?""",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            return {
+                "enabled": int(row["enabled"]) != 0,
+                "expire_days": int(row["expire_days"]) if row["expire_days"] is not None else None,
+                "traffic_gb": float(row["traffic_gb"]) if row["traffic_gb"] is not None else None,
+                "cooldown_hours": int(row["cooldown_hours"]) if row["cooldown_hours"] is not None else None,
+                "notify_failed": int(row["notify_failed"]) != 0,
+                "updated_at": int(row["updated_at"]),
+            }
+
+    async def save_alert_settings(
+        self,
+        user_id: int,
+        *,
+        enabled: bool | None = None,
+        expire_days: Any = _UNSET,
+        traffic_gb: Any = _UNSET,
+        cooldown_hours: Any = _UNSET,
+        notify_failed: bool | None = None,
+    ) -> dict[str, Any]:
+        """更新或创建用户个性化提醒配置。传 None 可把对应阈值恢复为跟随默认。"""
+        _require_tg_user_id(user_id)
+        now = int(time.time())
+        async with self.connection() as db, _write_transaction(db):
+            cur = await db.execute(
+                """SELECT enabled, expire_days, traffic_gb, cooldown_hours, notify_failed
+                   FROM user_alert_settings WHERE user_id=?""",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            cur_enabled = (int(row["enabled"]) != 0) if row else True
+            cur_exp = (int(row["expire_days"]) if row["expire_days"] is not None else None) if row else None
+            cur_trf = (float(row["traffic_gb"]) if row["traffic_gb"] is not None else None) if row else None
+            cur_cd = (int(row["cooldown_hours"]) if row["cooldown_hours"] is not None else None) if row else None
+            cur_fail = (int(row["notify_failed"]) != 0) if row else False
+
+            new_enabled = cur_enabled if enabled is None else enabled
+            new_exp = cur_exp if expire_days is _UNSET else expire_days
+            new_trf = cur_trf if traffic_gb is _UNSET else traffic_gb
+            new_cd = cur_cd if cooldown_hours is _UNSET else cooldown_hours
+            new_fail = cur_fail if notify_failed is None else notify_failed
+
+            e_int, exp_v, trf_v, cd_v, f_int = _validate_alert_fields(
+                enabled=new_enabled,
+                expire_days=new_exp,
+                traffic_gb=new_trf,
+                cooldown_hours=new_cd,
+                notify_failed=new_fail,
+            )
+            await db.execute(
+                """INSERT INTO user_alert_settings
+                   (user_id, enabled, expire_days, traffic_gb, cooldown_hours, notify_failed, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                     enabled=excluded.enabled,
+                     expire_days=excluded.expire_days,
+                     traffic_gb=excluded.traffic_gb,
+                     cooldown_hours=excluded.cooldown_hours,
+                     notify_failed=excluded.notify_failed,
+                     updated_at=excluded.updated_at""",
+                (user_id, e_int, exp_v, trf_v, cd_v, f_int, now),
+            )
+            return {
+                "enabled": e_int != 0,
+                "expire_days": exp_v,
+                "traffic_gb": trf_v,
+                "cooldown_hours": cd_v,
+                "notify_failed": f_int != 0,
+                "updated_at": now,
+            }
+
+    async def reset_alert_settings(self, user_id: int) -> bool:
+        """清除用户自定义提醒配置，使其完全回退服务端默认设置。"""
+        _require_tg_user_id(user_id)
+        async with self.connection() as db, _write_transaction(db):
+            cur = await db.execute(
+                "DELETE FROM user_alert_settings WHERE user_id=?",
+                (user_id,),
+            )
+            return cur.rowcount > 0
+
+    async def export_user_snapshot(self, user_id: int) -> dict[str, Any]:
+        """在同一锁内导出单个用户的完整个人数据快照（脱敏：不含 token、短链、授权表）。"""
+        _require_tg_user_id(user_id)
+        async with self.connection() as db:
+            cur = await db.execute(
+                "SELECT id, name FROM subscription_groups WHERE user_id=? ORDER BY id ASC",
+                (user_id,),
+            )
+            group_rows = await cur.fetchall()
+            group_names = {int(r["id"]): str(r["name"]) for r in group_rows}
+
+            cur = await db.execute(
+                """SELECT name, url, expire_at, traffic_used, traffic_total, nodes_json, group_id
+                   FROM subscriptions WHERE user_id=? ORDER BY id ASC""",
+                (user_id,),
+            )
+            sub_rows = await cur.fetchall()
+
+            cur = await db.execute(
+                "SELECT node_name, remark FROM path_maps WHERE user_id=? ORDER BY id ASC",
+                (user_id,),
+            )
+            path_rows = await cur.fetchall()
+
+            cur = await db.execute(
+                "SELECT name, url FROM temp_nodes WHERE user_id=? ORDER BY id ASC",
+                (user_id,),
+            )
+            temp_rows = await cur.fetchall()
+
+            cur = await db.execute(
+                """SELECT enabled, expire_days, traffic_gb, cooldown_hours, notify_failed
+                   FROM user_alert_settings WHERE user_id=?""",
+                (user_id,),
+            )
+            alert_row = await cur.fetchone()
+
+        subs_out: list[dict[str, Any]] = []
+        for r in sub_rows:
+            row_dict = dict(r)
+            url = str(row_dict.get("url") or "")
+            is_uploaded = url.startswith("uploaded://")
+            item: dict[str, Any] = {
+                "name": str(row_dict.get("name") or "未命名"),
+                "kind": "uploaded" if is_uploaded else "remote",
+                "url": None if is_uploaded else url,
+                "group": group_names.get(row_dict["group_id"]) if row_dict.get("group_id") is not None else None,
+                "expire_at": row_dict.get("expire_at"),
+                "traffic_used": row_dict.get("traffic_used"),
+                "traffic_total": row_dict.get("traffic_total"),
+                "nodes": nodes_of(row_dict),
+            }
+            subs_out.append(item)
+
+        alert_out: dict[str, Any] | None = None
+        if alert_row is not None:
+            alert_out = {
+                "enabled": int(alert_row["enabled"]) != 0,
+                "expire_days": int(alert_row["expire_days"]) if alert_row["expire_days"] is not None else None,
+                "traffic_gb": float(alert_row["traffic_gb"]) if alert_row["traffic_gb"] is not None else None,
+                "cooldown_hours": int(alert_row["cooldown_hours"]) if alert_row["cooldown_hours"] is not None else None,
+                "notify_failed": int(alert_row["notify_failed"]) != 0,
+            }
+
+        return {
+            "groups": [str(r["name"]) for r in group_rows],
+            "subscriptions": subs_out,
+            "path_maps": [
+                {"node_name": str(r["node_name"]), "remark": str(r["remark"])}
+                for r in path_rows
+            ],
+            "temp_nodes": [
+                {"name": str(r["name"]), "url": str(r["url"])}
+                for r in temp_rows
+            ],
+            "alert_settings": alert_out,
+        }
+
+    async def restore_user_snapshot(
+        self,
+        user_id: int,
+        snapshot: dict[str, Any],
+        *,
+        mode: str = "merge",
+    ) -> dict[str, int]:
+        """原子恢复个人数据快照。mode='merge' 跳过已存在项；'overwrite' 覆盖更新但保留原 Token。"""
+        _require_tg_user_id(user_id)
+        if mode not in ("merge", "overwrite"):
+            raise ValueError(f"不支持的恢复模式：{mode}")
+
+        now = int(time.time())
+        stats: dict[str, int] = {
+            "groups_added": 0,
+            "subs_added": 0,
+            "subs_updated": 0,
+            "subs_skipped": 0,
+            "path_maps_added": 0,
+            "path_maps_updated": 0,
+            "path_maps_skipped": 0,
+            "temp_nodes_added": 0,
+            "temp_nodes_updated": 0,
+            "temp_nodes_skipped": 0,
+            "alerts_restored": 0,
+        }
+
+        async with self.connection() as db, _write_transaction(db):
+            # 1. 分组：先确保所有用到的分组名都存在
+            group_ids: dict[str, int] = {}
+
+            async def _ensure_group(raw_name: str | None) -> int | None:
+                if raw_name is None:
+                    return None
+                clean = validate_group_name(raw_name)
+                key = _ascii_lower(clean)
+                if key in group_ids:
+                    return group_ids[key]
+                cur = await db.execute(
+                    "INSERT INTO subscription_groups(user_id, name) VALUES(?, ?) "
+                    "ON CONFLICT(user_id, name) DO NOTHING",
+                    (user_id, clean),
+                )
+                if cur.rowcount > 0:
+                    stats["groups_added"] += 1
+                    gid = int(cur.lastrowid)
+                else:
+                    cur = await db.execute(
+                        "SELECT id FROM subscription_groups WHERE user_id=? AND name=? COLLATE NOCASE",
+                        (user_id, clean),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise ValueError(f"无法解析分组：{clean}")
+                    gid = int(row["id"])
+                group_ids[key] = gid
+                return gid
+
+            for gname in snapshot.get("groups") or ():
+                await _ensure_group(gname)
+
+            # 2. 订阅：按标准化远程 URL 或 uploaded 文件名去重；overwrite 保留既有 Token
+            for item in snapshot.get("subscriptions") or ():
+                kind = str(item.get("kind") or "remote")
+                name = str(item.get("name") or "未命名").strip()[:64] or "未命名"
+                nodes = item.get("nodes") or []
+                nodes_json = json.dumps(nodes, ensure_ascii=False)
+                node_count = len(nodes)
+                gid = await _ensure_group(item.get("group"))
+                exp = item.get("expire_at")
+                t_used = item.get("traffic_used")
+                t_total = item.get("traffic_total")
+
+                if kind == "uploaded":
+                    cur = await db.execute(
+                        """SELECT id FROM subscriptions
+                           WHERE user_id=? AND name=? AND url LIKE 'uploaded://%'
+                           ORDER BY id ASC LIMIT 1""",
+                        (user_id, name),
+                    )
+                    existing = await cur.fetchone()
+                    if existing is not None:
+                        if mode == "merge":
+                            stats["subs_skipped"] += 1
+                        else:
+                            await db.execute(
+                                """UPDATE subscriptions
+                                   SET expire_at=?, traffic_used=?, traffic_total=?,
+                                       nodes_json=?, node_count=?, last_error=NULL,
+                                       group_id=?, updated_at=?
+                                   WHERE user_id=? AND id=?""",
+                                (exp, t_used, t_total, nodes_json, node_count, gid, now, user_id, int(existing["id"])),
+                            )
+                            stats["subs_updated"] += 1
+                    else:
+                        token = secrets.token_urlsafe(12)
+                        local_url = f"uploaded://{secrets.token_urlsafe(8)}"
+                        await db.execute(
+                            """INSERT INTO subscriptions
+                               (user_id, name, url, token, expire_at, traffic_used, traffic_total,
+                                nodes_json, node_count, last_error, created_at, updated_at, group_id)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)""",
+                            (user_id, name, local_url, token, exp, t_used, t_total, nodes_json, node_count, now, now, gid),
+                        )
+                        stats["subs_added"] += 1
+                else:
+                    norm_url = _normalize_subscription_url(str(item.get("url") or ""))
+                    cur = await db.execute(
+                        """SELECT id FROM subscriptions
+                           WHERE user_id=? AND url NOT LIKE 'uploaded://%' AND rtrim(url, '/')=?
+                           ORDER BY id ASC LIMIT 1""",
+                        (user_id, norm_url),
+                    )
+                    existing = await cur.fetchone()
+                    if existing is not None:
+                        if mode == "merge":
+                            stats["subs_skipped"] += 1
+                        else:
+                            await db.execute(
+                                """UPDATE subscriptions
+                                   SET name=?, url=?, expire_at=?, traffic_used=?, traffic_total=?,
+                                       nodes_json=?, node_count=?, last_error=NULL,
+                                       group_id=?, updated_at=?
+                                   WHERE user_id=? AND id=?""",
+                                (name, norm_url, exp, t_used, t_total, nodes_json, node_count, gid, now, user_id, int(existing["id"])),
+                            )
+                            stats["subs_updated"] += 1
+                    else:
+                        token = secrets.token_urlsafe(12)
+                        await db.execute(
+                            """INSERT INTO subscriptions
+                               (user_id, name, url, token, expire_at, traffic_used, traffic_total,
+                                nodes_json, node_count, last_error, created_at, updated_at, group_id)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)""",
+                            (user_id, name, norm_url, token, exp, t_used, t_total, nodes_json, node_count, now, now, gid),
+                        )
+                        stats["subs_added"] += 1
+
+            # 3. 路径映射
+            cur = await db.execute(
+                "SELECT node_name, remark FROM path_maps WHERE user_id=?",
+                (user_id,),
+            )
+            existing_paths = {str(r["node_name"]): str(r["remark"]) for r in await cur.fetchall()}
+            for pm in snapshot.get("path_maps") or ():
+                node_name = str(pm["node_name"])
+                remark = str(pm["remark"])
+                if node_name not in existing_paths:
+                    await db.execute(
+                        "INSERT INTO path_maps(user_id, node_name, remark) VALUES(?, ?, ?)",
+                        (user_id, node_name, remark),
+                    )
+                    existing_paths[node_name] = remark
+                    stats["path_maps_added"] += 1
+                elif mode == "overwrite" and existing_paths[node_name] != remark:
+                    await db.execute(
+                        "UPDATE path_maps SET remark=? WHERE user_id=? AND node_name=?",
+                        (remark, user_id, node_name),
+                    )
+                    existing_paths[node_name] = remark
+                    stats["path_maps_updated"] += 1
+                else:
+                    stats["path_maps_skipped"] += 1
+
+            # 4. 临时节点（按 URL 去重）
+            cur = await db.execute(
+                "SELECT id, url, name FROM temp_nodes WHERE user_id=? ORDER BY id ASC",
+                (user_id,),
+            )
+            existing_temps: dict[str, tuple[int, str]] = {}
+            for r in await cur.fetchall():
+                existing_temps.setdefault(str(r["url"]), (int(r["id"]), str(r["name"])))
+            for tn in snapshot.get("temp_nodes") or ():
+                t_url = str(tn["url"])
+                t_name = str(tn["name"])
+                if t_url not in existing_temps:
+                    cur = await db.execute(
+                        "INSERT INTO temp_nodes(user_id, url, name, created_at) VALUES(?, ?, ?, ?)",
+                        (user_id, t_url, t_name, now),
+                    )
+                    existing_temps[t_url] = (int(cur.lastrowid), t_name)
+                    stats["temp_nodes_added"] += 1
+                elif mode == "overwrite" and existing_temps[t_url][1] != t_name:
+                    tid = existing_temps[t_url][0]
+                    await db.execute(
+                        "UPDATE temp_nodes SET name=? WHERE user_id=? AND id=?",
+                        (t_name, user_id, tid),
+                    )
+                    existing_temps[t_url] = (tid, t_name)
+                    stats["temp_nodes_updated"] += 1
+                else:
+                    stats["temp_nodes_skipped"] += 1
+
+            # 5. 个性化提醒配置
+            alert_cfg = snapshot.get("alert_settings")
+            if isinstance(alert_cfg, dict):
+                cur = await db.execute(
+                    "SELECT 1 FROM user_alert_settings WHERE user_id=?",
+                    (user_id,),
+                )
+                has_alerts = await cur.fetchone() is not None
+                if not has_alerts or mode == "overwrite":
+                    e_int, exp_v, trf_v, cd_v, f_int = _validate_alert_fields(
+                        enabled=bool(alert_cfg.get("enabled", True)),
+                        expire_days=alert_cfg.get("expire_days"),
+                        traffic_gb=alert_cfg.get("traffic_gb"),
+                        cooldown_hours=alert_cfg.get("cooldown_hours"),
+                        notify_failed=bool(alert_cfg.get("notify_failed", False)),
+                    )
+                    await db.execute(
+                        """INSERT INTO user_alert_settings
+                           (user_id, enabled, expire_days, traffic_gb, cooldown_hours, notify_failed, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(user_id) DO UPDATE SET
+                             enabled=excluded.enabled,
+                             expire_days=excluded.expire_days,
+                             traffic_gb=excluded.traffic_gb,
+                             cooldown_hours=excluded.cooldown_hours,
+                             notify_failed=excluded.notify_failed,
+                             updated_at=excluded.updated_at""",
+                        (user_id, e_int, exp_v, trf_v, cd_v, f_int, now),
+                    )
+                    stats["alerts_restored"] = 1
+
+        return stats
 
 
 def nodes_of(sub: dict[str, Any]) -> list[dict[str, Any]]:

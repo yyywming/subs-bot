@@ -420,17 +420,121 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         await B.on_chosen_inline_result(owner, NS())
         self.assertEqual((await B.store.get_share(code))["inline_message_id"], "Y")
 
-    async def test_expire_list_has_no_cross_list_pagination(self) -> None:
+    @staticmethod
+    def _button(kb, label):
+        return next(b for row in kb.inline_keyboard for b in row if label in b.text)
+
+    async def _click(self, kb, label, ctx):
+        upd, edits, _ = self._cb(self._button(kb, label).callback_data)
+        await B.on_callback(upd, ctx)
+        text, kwargs = edits[-1]
+        return text, kwargs["reply_markup"]
+
+    async def test_expire_list_reaches_all_subscriptions_without_crossing_lists(self) -> None:
         now = int(time.time())
-        for i in range(12):
-            s = await B.store.add_sub(1, f"S{i}", f"https://s{i}.example.com")
-            await B.store.update_sub(1, int(s["id"]), expire_at=now + (i + 1) * 3600)
+        await B.store.add_sub(1, "Permanent", "https://permanent.example.com")
+        foreign = await B.store.add_sub(2, "Other", "https://other.example.com")
+        await B.store.update_sub(2, foreign["id"], expire_at=now + 60)
+        for i in range(41):
+            name = f"S{i:02d}<&𠮷" + "&" * 90
+            sub = await B.store.add_sub(1, name, f"https://s{i}.example.com")
+            await B.store.update_sub(1, sub["id"], expire_at=now + (41 - i) * 3600)
+        ctx = NS(user_data={"sort_mode": "名称"}, args=[])
         upd, replies = self._text("临期列表")
-        await B.cmd_expire(upd, NS(user_data={}, args=[]))
-        kb = replies[-1][1]["reply_markup"]
-        datas = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-        self.assertNotIn("list:page:1", datas)
-        self.assertEqual(sum(1 for d in datas if d and d.startswith("sub:open:")), 12)
+        await B.cmd_expire(upd, ctx)
+        text, kw = replies[-1]
+        kb = kw["reply_markup"]
+        self.assertIn("#42 <b>S40&lt;&amp;𠮷", text)
+        self.assertIn("共41个", text)
+        numbers = []
+        for page in range(1, 7):
+            self.assertIn(f"第 {page}/6 页", text)
+            self.assertLessEqual(B._utf16_len(text), 4096)
+            for row in kb.inline_keyboard:
+                for btn in row:
+                    self.assertLessEqual(len(btn.callback_data.encode()), 64)
+                    if btn.callback_data.startswith("sub:open:"):
+                        self.assertLessEqual(B._utf16_len(btn.text), 64)
+                        numbers.append(int(btn.text.split("#")[1].split()[0]))
+            if page < 6:
+                text, kb = await self._click(kb, "下一页", ctx)
+        self.assertEqual(numbers, list(range(42, 1, -1)))
+        self.assertIn("#2 <b>S00", text)
+        text, _ = await self._click(kb, "上一页", ctx)
+        self.assertIn("第 5/6 页", text)
+
+    async def test_expire_boundaries_empty_filter_and_invalid_arguments(self) -> None:
+        now = int(time.time())
+        for name, offset in (("Past", -1), ("Week", 7 * 86400), ("Later", 7 * 86400 + 1),
+                             ("Fortnight", 14 * 86400), ("Year", 365 * 86400)):
+            sub = await B.store.add_sub(1, name, f"https://{name}.example.com")
+            await B.store.update_sub(1, sub["id"], expire_at=now + offset)
+        ctx = NS(user_data={}, args=["1"])
+        with patch.object(B.time, "time", return_value=now):
+            upd, replies = self._text("/expire 1")
+            await B.cmd_expire(upd, ctx)
+            self.assertIn("为空", replies[-1][0])
+            text, kb = await self._click(replies[-1][1]["reply_markup"], "7 天", ctx)
+            self.assertIn("#2 <b>Week</b>", text)
+            self.assertNotIn("Later", text)
+            self.assertNotIn("Past", text)
+            text, _ = await self._click(kb, "14 天", ctx)
+            self.assertIn("共3个", text)
+            self.assertIn("Fortnight", text)
+            self.assertEqual([idx for idx, _, _ in await B.search_subs(1, "is:soon")], [2, 3, 4])
+            ctx.args = ["365"]
+            await B.cmd_expire(upd, ctx)
+            self.assertIn("Year", replies[-1][0])
+        for args in (["0"], ["366"], ["-1"], ["1.5"], ["²"], ["9" * 5000], ["3", "7"]):
+            ctx.args = args
+            await B.cmd_expire(upd, ctx)
+            self.assertIn("用法：/expire", replies[-1][0])
+
+    async def test_expire_detail_navigation_and_delete_on_last_page(self) -> None:
+        now = int(time.time())
+        for i in range(9):
+            sub = await B.store.add_imported_sub(1, f"File{i}", [{"name": "Node", "type": "ss"}])
+            await B.store.update_sub(1, sub["id"], expire_at=now + 3600 + i * 60)
+        ctx = NS(user_data={}, args=["7"])
+        upd, replies = self._text("/expire 7")
+        await B.cmd_expire(upd, ctx)
+        _, kb = await self._click(replies[-1][1]["reply_markup"], "下一页", ctx)
+        _, detail = await self._click(kb, "File8", ctx)
+        _, detail = await self._click(detail, "刷新订阅", ctx)
+        _, nodes = await self._click(detail, "浏览全部节点", ctx)
+        _, detail = await self._click(nodes, "返回订阅详情", ctx)
+        await self._click(kb, "30 天", ctx)  # 另一张卡片不应重置原来的筛选
+        text, _ = await self._click(detail, "返回临期列表", ctx)
+        self.assertIn("7 天内 ｜ 第 2/2 页", text)
+        rename, _, _ = self._cb(self._button(detail, "重命名").callback_data)
+        await B.on_callback(rename, ctx)
+        msg, renamed = self._text("Renamed")
+        await B.handle_text(msg, ctx)
+        _, confirm = await self._click(renamed[-1][1]["reply_markup"], "删除订阅", ctx)
+        text, _ = await self._click(confirm, "取消", ctx)
+        self.assertIn("Renamed", text)
+        self.assertIn("7 天内 ｜ 第 2/2 页", text)
+        text, _ = await self._click(confirm, "确认删除", ctx)
+        self.assertIn("7 天内 ｜ 第 1/1 页", text)
+        self.assertNotIn("Renamed", text)
+        self.assertEqual(await B.store.count_subs(1), 8)
+
+    async def test_expire_alert_opens_configured_window_and_shows_minutes(self) -> None:
+        now = int(time.time())
+        for name, offset in (("LastMinute", 59), ("Soon", 1800), ("Later", 20 * 86400)):
+            sub = await B.store.add_sub(1, name, f"https://{name}.example.com")
+            await B.store.update_sub(1, sub["id"], expire_at=now + offset)
+        bot = NS(send_message=AsyncMock())
+        with patch.object(B.config, "ALERT_EXPIRE_DAYS", 21), patch.object(B.time, "time", return_value=now):
+            await B.check_and_notify_alerts(bot, 1)
+            notice = bot.send_message.await_args.kwargs
+            self.assertIn("不足1分钟", notice["text"])
+            self.assertIn("30分钟", notice["text"])
+            text, kb = await self._click(notice["reply_markup"], "21 天内到期", NS(user_data={}))
+            self.assertIn("Later", text)
+            self.assertIn("30分钟", self._button(kb, "Soon").text)
+            default, _ = await B.render_expire_page(1)
+            self.assertNotIn("Later", default)
 
     async def test_alerts_are_split_into_sendable_chunks(self) -> None:
         now = int(time.time())
@@ -469,7 +573,6 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         # 1. HOME_INLINE_KB 和 MAIN_KB 都必须是内联键盘，不再弹出底部 ReplyKeyboard
         self.assertIsInstance(B.HOME_INLINE_KB, InlineKeyboardMarkup)
         self.assertIsInstance(B.MAIN_KB, InlineKeyboardMarkup)
-        self.assertEqual(len(B.HOME_INLINE_KB.inline_keyboard), 5)
         self.assertTrue(all(len(row) == 2 for row in B.HOME_INLINE_KB.inline_keyboard))
         self.assertEqual(B.BOT_COMMANDS[0].command, "start")
         self.assertIn("主菜单", B.BOT_COMMANDS[0].description)
@@ -515,6 +618,8 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
 
         for cb_data, expected_substr in (
             ("menu:list", "订阅列表"),
+            ("menu:groups", "订阅分组"),
+            ("menu:batch", "批量操作"),
             ("menu:search", "搜索订阅"),
             ("menu:expire", "临期列表"),
             ("menu:export", "导出完成"),

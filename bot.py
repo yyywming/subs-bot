@@ -30,6 +30,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -88,6 +89,25 @@ from convert import (
     _check_public_url,
 )
 from db import Store, nodes_of
+from group_panel import GroupPanel
+from backup_restore import (
+    BackupPanel,
+    BackupValidationError,
+    compute_restore_preview,
+    format_restore_result,
+    is_backup_payload,
+    parse_backup_bytes,
+    render_backup_home,
+    serialize_backup,
+)
+from health_alerts import (
+    EffectiveAlertConfig,
+    parse_custom_expire_days,
+    parse_custom_traffic_gb,
+    render_alert_settings_panel,
+    render_health_dashboard,
+    resolve_alert_config,
+)
 from apitest import (
     MAX_API_PAIRS,
     format_probe_result,
@@ -155,6 +175,8 @@ MAX_SHORTLINK_RESPONSE_BYTES = 64 * 1024
 TG_COPY_TEXT_LIMIT = 256
 # 正文预算：给标题/按钮说明等固定文案留出余量
 TG_SAFE_BODY = 3800
+DEFAULT_EXPIRE_DAYS = 14
+MAX_EXPIRE_DAYS = 365
 
 _URL_TRAILING_PUNCT = ".,;:!?)]}>\"'，。；：！？）】》」』、"
 
@@ -232,19 +254,31 @@ HOME_INLINE_KB = InlineKeyboardMarkup([
         InlineKeyboardButton("🔍 搜索订阅", callback_data="menu:search"),
     ],
     [
+        InlineKeyboardButton("订阅分组", callback_data="menu:groups"),
+        InlineKeyboardButton("批量操作", callback_data="menu:batch"),
+    ],
+    [
+        InlineKeyboardButton("🩺 健康仪表盘", callback_data="menu:health"),
         InlineKeyboardButton("🟠 临期列表", callback_data="menu:expire"),
+    ],
+    [
+        InlineKeyboardButton("🔔 提醒设置", callback_data="menu:alerts"),
+        InlineKeyboardButton("💾 备份恢复", callback_data="menu:backup"),
+    ],
+    [
         InlineKeyboardButton("📤 导出链接", callback_data="menu:export"),
-    ],
-    [
         InlineKeyboardButton("🔄 更新所有", callback_data="menu:updateall"),
+    ],
+    [
         InlineKeyboardButton("♻️ 撤销删除", callback_data="menu:recycle"),
-    ],
-    [
         InlineKeyboardButton("🧭 路径对应", callback_data="menu:path"),
-        InlineKeyboardButton("🧪 临时节点", callback_data="menu:temp"),
     ],
     [
+        InlineKeyboardButton("🧪 临时节点", callback_data="menu:temp"),
         InlineKeyboardButton("🤖 API 测试", callback_data="menu:ai"),
+    ],
+    [
+        InlineKeyboardButton("🔢 核对编号", callback_data="menu:renumber"),
         InlineKeyboardButton("❓ 帮助菜单", callback_data="menu:help"),
     ],
 ])
@@ -573,50 +607,43 @@ def remain_traffic_gb(sub: dict[str, Any]) -> float | None:
     return max(float(total) - float(used), 0.0)
 
 
-def list_button_label(idx: int, sub: dict[str, Any]) -> str:
+def _expires_within(exp: int | None, now: int, days: int = DEFAULT_EXPIRE_DAYS) -> bool:
+    return exp is not None and now <= exp <= now + days * 86400
+
+
+def list_button_label(idx: int, sub: dict[str, Any], *, now: int | None = None) -> str:
+    if now is None:
+        now = int(time.time())
     remain = remain_traffic_gb(sub)
     remain_s = f"{remain:.2f} GB" if remain is not None else "? GB"
     exp = sub.get("expire_at")
-    now = int(time.time())
-    if exp is None or exp <= 0:
-        days = "长期"
-        is_expired = False
-        is_soon = False
+    if not exp or exp < 0 or exp - now > 10 * 365 * 86400:
+        duration = "长期"
+    elif exp - now < 86400:
+        duration = remain_text(exp, now=now)
     else:
-        delta = exp - now
-        if delta < 0:
-            days = "已过期"
-            is_expired = True
-            is_soon = False
-        elif delta > 10 * 365 * 86400:
-            days = "长期"
-            is_expired = False
-            is_soon = False
-        else:
-            days_num = max(0, delta // 86400)
-            days = f"{days_num}天"
-            is_expired = False
-            is_soon = 0 <= delta <= 14 * 86400
+        duration = f"{(exp - now) // 86400}天"
 
-    is_drained = remain is not None and remain <= 0.001
-    if is_expired or is_drained:
+    if (exp is not None and 0 < exp < now) or (remain is not None and remain <= 0.001):
         status_icon = "🔴"
-    elif is_soon:
+    elif _expires_within(exp, now):
         status_icon = "🟠"
     else:
         status_icon = "🟢"
 
+    prefix = f"{status_icon}#{idx} "
+    suffix = f" [{truncate_utf16(remain_s, 20)}] {duration}"
     name = str(sub.get("name") or "未命名").strip()
-    label = f"{status_icon}#{idx} {name} [{remain_s}] {days}"
-    return label[:64]
+    return prefix + truncate_utf16(name, 64 - _utf16_len(prefix + suffix)) + suffix
 
 
-def sub_summary_line(idx: int, sub: dict[str, Any]) -> str:
+def sub_summary_line(idx: int, sub: dict[str, Any], *, now: int | None = None) -> str:
     remain = remain_traffic_gb(sub)
-    remain_s = format_bytes_gb(remain)
-    expire = remain_text(sub.get("expire_at"))
+    remain_s = truncate_utf16(format_bytes_gb(remain), 32)
+    expire = remain_text(sub.get("expire_at"), now=now)
+    name = truncate_utf16(sub["name"], 64)
     return (
-        f"#{idx} <b>{html.escape(sub['name'])}</b>\n"
+        f"#{idx} <b>{html.escape(name, quote=False)}</b>\n"
         f"剩余流量 {html.escape(remain_s)} · {html.escape(expire)}"
     )
 
@@ -633,7 +660,7 @@ def _sub_status_badge(sub: dict[str, Any], remain_traffic: float | None) -> str:
         return "🔴 已过期"
     if remain_traffic is not None and remain_traffic <= 0.001:
         return "🔴 流量耗尽"
-    if exp is not None and 0 <= int(exp) - now <= 14 * 86400:
+    if _expires_within(exp, now):
         return "🟠 即将到期"
     return "🟢 状态正常"
 
@@ -662,7 +689,7 @@ def detail_text(sub: dict[str, Any], idx: int) -> str:
         remain_traffic = max(total - traffic_used, 0)
 
     status_badge = _sub_status_badge(sub, remain_traffic)
-    proto_line = _protocol_summary(nodes)
+    proto_line = truncate_utf16(_protocol_summary(nodes), 120)
     updated_ts = sub.get("updated_at")
     updated_str = format_expire(int(updated_ts)) if updated_ts else "未知"
 
@@ -673,7 +700,8 @@ def detail_text(sub: dict[str, Any], idx: int) -> str:
     err = sub.get("last_error")
     err_text = truncate_utf16(str(err), 300) if err else ""
     url_text = truncate_utf16(str(sub.get("url") or ""), 600)
-    fixed_cost = 760 + _utf16_len(html.escape(str(sub.get("name") or ""))) + _utf16_len(html.escape(url_text)) + _utf16_len(html.escape(err_text))
+    name = html.escape(truncate_utf16(sub["name"], 128), quote=False)
+    fixed_cost = 760 + _utf16_len(name) + _utf16_len(html.escape(url_text)) + _utf16_len(html.escape(err_text))
     node_budget = max(300, TG_SAFE_BODY - fixed_cost)
     node_lines: list[str] = []
     used_chars = 0
@@ -705,11 +733,16 @@ def detail_text(sub: dict[str, Any], idx: int) -> str:
         summary_lines.append(f"⚠️ 刷新错误: {html.escape(err_text)}")
 
     return (
-        f"📦 <b>{html.escape(sub['name'])}</b>  ({status_badge})\n"
+        f"📦 <b>{name}</b>  ({status_badge})\n"
         f"订阅链接: <code>{html.escape(url_text)}</code>\n"
         f"<blockquote>{chr(10).join(summary_lines)}</blockquote>\n"
         f"<blockquote expandable>📡 节点列表 ({len(nodes)} 个，支持下拉展开):\n{node_preview}</blockquote>"
     )
+
+
+def _expiry_suffix(days: int | None) -> str:
+    # 跟随每张卡片传递，不在 user_data 中共享筛选条件。
+    return f":expire:{days}" if days is not None else ""
 
 
 def detail_keyboard(
@@ -719,7 +752,11 @@ def detail_keyboard(
     *,
     back_cb: str | None = None,
     back_label: str = "⬅️ 返回列表",
+    expire_days: int | None = None,
 ) -> InlineKeyboardMarkup:
+    suffix = _expiry_suffix(expire_days)
+    if expire_days is not None:
+        back_label = "返回临期列表"
     rows = [
         [
             InlineKeyboardButton("Clash Meta", callback_data=f"sub:fmt:{sub_id}:clash"),
@@ -732,22 +769,22 @@ def detail_keyboard(
             InlineKeyboardButton("🔗 生成短链", callback_data=f"sub:short:{sub_id}"),
         ],
         [
-            InlineKeyboardButton("🔄 刷新订阅", callback_data=f"sub:refresh:{sub_id}:{page}"),
-            InlineKeyboardButton("✏️ 重命名", callback_data=f"sub:rename:{sub_id}:{page}"),
-            InlineKeyboardButton("🔗 更换链接", callback_data=f"sub:editurl:{sub_id}:{page}"),
+            InlineKeyboardButton("🔄 刷新订阅", callback_data=f"sub:refresh:{sub_id}:{page}{suffix}"),
+            InlineKeyboardButton("✏️ 重命名", callback_data=f"sub:rename:{sub_id}:{page}{suffix}"),
+            InlineKeyboardButton("🔗 更换链接", callback_data=f"sub:editurl:{sub_id}:{page}{suffix}"),
         ],
         [
             InlineKeyboardButton("📦 导出节点", callback_data=f"sub:nodes:{sub_id}"),
-            InlineKeyboardButton("🔑 重置Token", callback_data=f"sub:retoken:{sub_id}:{page}"),
+            InlineKeyboardButton("🔑 重置Token", callback_data=f"sub:retoken:{sub_id}:{page}{suffix}"),
         ],
     ]
     if node_count > 0:
         rows.append([
-            InlineKeyboardButton(f"📡 浏览全部节点 ({node_count}个)", callback_data=f"sub:vn:{sub_id}:{page}:0")
+            InlineKeyboardButton(f"📡 浏览全部节点 ({node_count}个)", callback_data=f"sub:vn:{sub_id}:{page}:0{suffix}")
         ])
     rows.append([
-        InlineKeyboardButton("🗑 删除订阅", callback_data=f"sub:delask:{sub_id}:{page}"),
-        InlineKeyboardButton(back_label, callback_data=back_cb or f"sub:back:{page}"),
+        InlineKeyboardButton("🗑 删除订阅", callback_data=f"sub:delask:{sub_id}:{page}{suffix}"),
+        InlineKeyboardButton(back_label, callback_data=back_cb or f"sub:back:{page}{suffix}"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -794,6 +831,10 @@ def list_keyboard(
         InlineKeyboardButton(f"🔀 排序:{sort_mode}", callback_data=f"list:sort:{page}"),
         InlineKeyboardButton("🔢 跳转页", callback_data="list:jump"),
         InlineKeyboardButton("🔄 更新所有", callback_data="list:updateall"),
+    ])
+    rows.append([
+        InlineKeyboardButton("订阅分组", callback_data="menu:groups"),
+        InlineKeyboardButton("批量操作", callback_data=f"batch:open:{page}"),
     ])
     rows.append([
         InlineKeyboardButton("🔍 搜索订阅", callback_data="search:ask"),
@@ -910,13 +951,11 @@ async def render_list(user_id: int, page: int = 0, sort_mode: str = "默认") ->
     subs = sort_subs(raw_subs, sort_mode)
     page_size = 8
     now = int(time.time())
-    soon_count = sum(
-        1 for s in subs
-        if s.get("expire_at") and 0 <= s["expire_at"] - now <= 14 * 86400
-    )
+    soon_count = sum(_expires_within(s.get("expire_at"), now) for s in subs)
     if not subs:
         return "📁 <b>订阅列表为空</b>\n\n直接发送订阅链接即可添加。", InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🏠 主菜单", callback_data="list:home")]]
+            [[InlineKeyboardButton("订阅分组", callback_data="menu:groups"),
+              InlineKeyboardButton("🏠 主菜单", callback_data="list:home")]]
         )
     total_pages = max(1, (len(subs) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -1022,6 +1061,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
 
+    scoped = interaction_data(update, context)
+    _close_group_panel(scoped)
+    _close_backup_panel(scoped)
+    scoped.pop("await", None)
     name = update.effective_user.first_name or "用户"
     # 清除历史上可能残留在客户端底部的旧 ReplyKeyboard，再发送图一同款内联主菜单卡片
     cleanup_msg = None
@@ -1053,7 +1096,12 @@ def render_help_text(bot: Any = None) -> str:
         "<blockquote>"
         "<b>常用指令</b>\n"
         "• /list — 订阅列表（支持流量/到期/名称排序）\n"
-        "• /expire — 查看 14 天内临期订阅\n"
+        "• /groups — 新建、重命名、解散个人分组，按组查看订阅\n"
+        "• /batch — 跨页勾选，刷新、私聊导出、移动分组或移入回收站\n"
+        "• /health — 订阅健康仪表盘（状态/流量/分组汇总与异常重试）\n"
+        "• /alerts — 个性化提醒设置（静音、临期天数、低流量、冷却间隔）\n"
+        "• /backup — 个人数据备份导出与恢复（仅私聊）\n"
+        f"• /expire [天数] — 默认 {DEFAULT_EXPIRE_DAYS} 天，支持 1–{MAX_EXPIRE_DAYS} 天，如 <code>/expire 7</code>\n"
         "• /export — 全部订阅与临时节点聚合去重导出\n"
         "• /temp — 管理临时节点（单删 / 一键转正式订阅）\n"
         "• /path 关键词 名称 — 节点路径映射（<code>/path clear</code> 清空）\n"
@@ -1105,49 +1153,74 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
+    scoped = interaction_data(update, context)
+    _close_group_panel(scoped)
+    _close_backup_panel(scoped)
     text, kb = await render_list(scope_owner(update), 0, sort_mode=_current_sort_mode(context))
     await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
 
 
-async def render_expire_page(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+def _parse_expire_days(raw: str) -> int | None:
+    if len(raw) > 3 or not is_ascii_digits(raw):
+        return None
+    days = int(raw)
+    return days if 1 <= days <= MAX_EXPIRE_DAYS else None
+
+
+async def render_expire_page(
+    user_id: int, page: int = 0, *, days: int = DEFAULT_EXPIRE_DAYS
+) -> tuple[str, InlineKeyboardMarkup]:
+    # 元数据按 id 升序返回。先编号再筛选、排序，编号与 /list 和数字输入一致。
     subs = await store.list_subs_meta(user_id)
     now = int(time.time())
-    soon = []
-    for i, sub in enumerate(subs, start=1):
-        exp = sub.get("expire_at")
-        if not exp:
-            continue
-        if 0 <= exp - now <= 14 * 86400:
-            soon.append((i, sub))
-    soon.sort(key=lambda pair: int(pair[1].get("expire_at") or 0))
-    if not soon:
-        nav = [[
-            InlineKeyboardButton("📦 订阅列表", callback_data="list:page:0"),
-            InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
-        ]]
-        return (
-            "🟠 临期列表为空，当前没有 14 天内到期的订阅。",
-            InlineKeyboardMarkup(nav),
+    soon = [(idx, sub) for idx, sub in enumerate(subs, 1) if _expires_within(sub.get("expire_at"), now, days)]
+    soon.sort(key=lambda pair: pair[1]["expire_at"])
+    page_size = 8
+    pages = max(1, (len(soon) + page_size - 1) // page_size)
+    page = max(0, min(page, pages - 1))
+    start = page * page_size
+    suffix = _expiry_suffix(days)
+    rows: list[list[InlineKeyboardButton]] = []
+    if soon:
+        lines = [f"🟠 <b>临期列表 共{len(soon)}个</b>（{days} 天内 ｜ 第 {page + 1}/{pages} 页）"]
+        for idx, sub in soon[start : start + page_size]:
+            lines.append(f"{sub_summary_line(idx, sub, now=now)} · 到期 {format_expire(sub['expire_at'])}")
+            rows.append([InlineKeyboardButton(
+                list_button_label(idx, sub, now=now), callback_data=f"sub:open:{sub['id']}:{page}{suffix}"
+            )])
+        text = "\n\n".join(lines)
+    else:
+        text = f"🟠 临期列表为空，当前没有 {days} 天内到期的订阅。"
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("上一页", callback_data=f"sub:back:{page - 1}{suffix}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+        if page + 1 < pages:
+            nav.append(InlineKeyboardButton("下一页", callback_data=f"sub:back:{page + 1}{suffix}"))
+        rows.append(nav)
+    rows.append([
+        InlineKeyboardButton(
+            f"[{n} 天]" if n == days else f"{n} 天",
+            callback_data="noop" if n == days else f"sub:back:0{_expiry_suffix(n)}",
         )
-    # 临期列表一次性展示：正文最多 20 条摘要，按钮最多 40 个且全部在同一“页”内。
-    # 旧实现把全部条目交给 list_keyboard(page_size=8)：超过 8 条时出现指向主列表的
-    # ➡️ 翻页（点了跳到普通订阅列表第 2 页），和正文里写死的“第1/1页”自相矛盾。
-    shown = soon[:40]
-    summary_lines = [sub_summary_line(idx, s) for idx, s in soon[:20]]
-    more = f"\n\n<i>（共 {len(soon)} 条，正文仅展示前 20 条）</i>" if len(soon) > 20 else ""
-    text = (
-        f"🟠 <b>临期列表 共{len(soon)}个</b>\n\n"
-        + "\n\n".join(summary_lines)
-        + more
-    )
-    kb = list_keyboard(0, len(shown), max(1, len(shown)), shown)
-    return text, kb
+        for n in (1, 3, 7, DEFAULT_EXPIRE_DAYS, 30)
+    ])
+    rows.extend(MAIN_KB.inline_keyboard)
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def cmd_expire(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await deny(update):
         return
-    text, kb = await render_expire_page(scope_owner(update))
+    args = context.args or []
+    days = _parse_expire_days(args[0]) if args else DEFAULT_EXPIRE_DAYS
+    if len(args) > 1 or days is None:
+        await update.effective_message.reply_text(
+            f"用法：/expire [天数]，请输入 1–{MAX_EXPIRE_DAYS} 的整数，例如 /expire 7。", reply_markup=MAIN_KB
+        )
+        return
+    text, kb = await render_expire_page(scope_owner(update), days=days)
     await update.effective_message.reply_html(text, reply_markup=kb)
 
 
@@ -1547,12 +1620,11 @@ async def cmd_delete_match(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not hits:
         await update.effective_message.reply_text("没有匹配订阅。", reply_markup=MAIN_KB)
         return
-    for sub in hits:
-        await store.delete_sub(scope_owner(update), int(sub["id"]))
+    removed = await store.delete_subs(scope_owner(update), [s["id"] for s in hits])
     names = "\n".join(f"• {truncate_utf16(str(s['name']), 40)}" for s in hits[:20])
     more = f"\n… 等共 {len(hits)} 个" if len(hits) > 20 else ""
     await update.effective_message.reply_text(
-        f"✅ 已删除 {len(hits)} 个匹配订阅：\n{names}{more}\n\n误删可在「♻️ 撤销删除」回收站中 30 天内恢复。",
+        f"✅ 已删除 {removed} 个匹配订阅：\n{names}{more}\n\n误删可在「♻️ 撤销删除」回收站中 30 天内恢复。",
         reply_markup=MAIN_KB,
     )
 
@@ -1746,7 +1818,7 @@ def _sub_status_flags(sub: dict[str, Any], now: int | None = None) -> set[str]:
     is_uploaded = url.startswith("uploaded://")
     is_expired = exp_int is not None and 0 < exp_int < ts
     is_drained = remain is not None and remain <= 0.001
-    is_soon = exp_int is not None and exp_int > 0 and 0 <= exp_int - ts <= 14 * 86400
+    is_soon = _expires_within(exp_int, ts)
     is_longterm = exp_int is None or exp_int <= 0 or (exp_int - ts > 10 * 365 * 86400)
 
     flags: set[str] = set()
@@ -2042,28 +2114,37 @@ async def render_search_export(
         return "没有匹配订阅。", fallback_kb
 
     sub_ids = [int(hit["id"]) for hit in hit_subs]
-    nodes = await mapped_nodes_for_user(user_id, sub_ids, dedup=True)
-    if not nodes:
-        return "匹配订阅暂无可导出节点。", fallback_kb
-
-    code = await store.create_short(
-        user_id,
-        "aggregate://ids/" + ",".join(str(sid) for sid in sub_ids),
-    )
-    clash_url = f"{PUBLIC_BASE_URL}/agg/{code}/clash"
-    singbox_url = f"{PUBLIC_BASE_URL}/agg/{code}/singbox"
-    base64_url = f"{PUBLIC_BASE_URL}/agg/{code}/base64"
-    surge_url = f"{PUBLIC_BASE_URL}/agg/{code}/surge"
-    qx_url = f"{PUBLIC_BASE_URL}/agg/{code}/qx"
     parsed = parse_search_query(clean_q)
     if parsed.preset_key and parsed.preset_key in SEARCH_PRESETS:
         cond_label = SEARCH_PRESETS[parsed.preset_key]
     else:
         cond_label = truncate_utf16(clean_q, 60) if clean_q else "全部订阅"
 
+    result = await _export_subset(user_id, sub_ids, f"条件: <code>{html.escape(cond_label)}</code> ｜ 命中订阅")
+    if result is None:
+        return "匹配订阅暂无可导出节点。", fallback_kb
+    text, kb = result
+    if back_to_search:
+        kb = InlineKeyboardMarkup([*kb.inline_keyboard, *fallback_kb.inline_keyboard])
+    return text, kb
+
+
+async def _export_subset(
+    user_id: int, sub_ids: list[int], condition: str = ""
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    nodes = await mapped_nodes_for_user(user_id, sub_ids, dedup=True)
+    if not nodes:
+        return None
+    code = await store.create_short(user_id, "aggregate://ids/" + ",".join(map(str, sub_ids)))
+    clash_url = f"{PUBLIC_BASE_URL}/agg/{code}/clash"
+    singbox_url = f"{PUBLIC_BASE_URL}/agg/{code}/singbox"
+    base64_url = f"{PUBLIC_BASE_URL}/agg/{code}/base64"
+    surge_url = f"{PUBLIC_BASE_URL}/agg/{code}/surge"
+    qx_url = f"{PUBLIC_BASE_URL}/agg/{code}/qx"
+    title = "搜索导出完成" if condition else "批量导出完成"
     text = (
-        f"📦 <b>搜索导出完成</b>\n"
-        f"<blockquote>条件: <code>{html.escape(cond_label)}</code> ｜ 命中订阅: <b>{len(hit_subs)}</b> 个\n"
+        f"📦 <b>{title}</b>\n"
+        f"<blockquote>{condition or '所选订阅'}: <b>{len(sub_ids)}</b> 个\n"
         f"导出节点: <b>{len(nodes)}</b>（已去重）｜ 协议: <code>{html.escape(_protocol_summary(nodes))}</code></blockquote>\n\n"
         f"Clash Meta:\n<code>{html.escape(clash_url)}</code>\n"
         f"Sing-box:\n<code>{html.escape(singbox_url)}</code>\n"
@@ -2072,15 +2153,7 @@ async def render_search_export(
         f"QX:\n<code>{html.escape(qx_url)}</code>\n\n"
         f"短链码: <code>{html.escape(code)}</code>"
     )
-    kb = _export_copy_keyboard(code)
-    if back_to_search:
-        rows = [list(row) for row in kb.inline_keyboard]
-        rows.append([
-            InlineKeyboardButton("⬅️ 返回搜索", callback_data="search:page:0"),
-            InlineKeyboardButton("🔍 换词搜索", callback_data="search:ask"),
-        ])
-        kb = InlineKeyboardMarkup(rows)
-    return text, kb
+    return text, _export_copy_keyboard(code)
 
 
 async def cmd_search_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2421,6 +2494,436 @@ def _format_single_sub_receipt(title: str, sub: dict[str, Any], idx: int | None 
     )
 
 
+async def _refresh_subset(user_id: int, subs: list[dict[str, Any]]) -> set[int]:
+    """局部刷新与搜索共用并发上限；单项失败不影响其它订阅。"""
+    sem = asyncio.Semaphore(max(1, UPDATE_CONCURRENCY))
+    failed: set[int] = set()
+
+    async def run(sub: dict[str, Any]) -> None:
+        async with sem:
+            try:
+                result = await refresh_sub(user_id, sub, rename=False, meta_only=True)
+            except Exception as exc:
+                log.warning("refresh failed for #%s: %s", sub["id"], type(exc).__name__)
+                failed.add(sub["id"])
+            else:
+                if result.get("last_error"):
+                    failed.add(sub["id"])
+
+    await asyncio.gather(*(run(sub) for sub in subs))
+    return failed
+
+
+def _close_group_panel(scoped: dict[str, Any]) -> None:
+    scoped.pop("group_panel", None)
+    if scoped.get("await") == "group_name":
+        scoped.pop("await")
+
+
+def _close_backup_panel(scoped: dict[str, Any]) -> None:
+    scoped.pop("backup_panel", None)
+    if scoped.get("await") == "backup_upload":
+        scoped.pop("await")
+
+
+async def _effective_alert_config(user_id: int) -> EffectiveAlertConfig:
+    saved = await store.get_alert_settings(user_id)
+    return resolve_alert_config(
+        saved,
+        default_expire_days=int(config.ALERT_EXPIRE_DAYS),
+        default_traffic_gb=float(config.ALERT_TRAFFIC_GB),
+    )
+
+
+async def render_health_page(user_id: int, *, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    subs = await store.list_subs_meta(user_id)
+    groups = await store.list_groups(user_id)
+    cfg = await _effective_alert_config(user_id)
+    return render_health_dashboard(subs, groups, cfg, banner=banner)
+
+
+async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    scoped = interaction_data(update, context)
+    _close_group_panel(scoped)
+    _close_backup_panel(scoped)
+    text, kb = await render_health_page(scope_owner(update))
+    await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def render_alerts_page(user_id: int, *, notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    cfg = await _effective_alert_config(user_id)
+    return render_alert_settings_panel(
+        cfg,
+        default_expire_days=int(config.ALERT_EXPIRE_DAYS),
+        default_traffic_gb=float(config.ALERT_TRAFFIC_GB),
+        notice=notice,
+    )
+
+
+async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    scoped = interaction_data(update, context)
+    _close_group_panel(scoped)
+    _close_backup_panel(scoped)
+    text, kb = await render_alerts_page(scope_owner(update))
+    await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def render_backup_page(user_id: int, *, notice: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    subs_count = await store.count_subs(user_id)
+    groups = await store.list_groups(user_id)
+    paths = await store.list_path_maps(user_id)
+    temps = await store.list_temp(user_id)
+    saved_alerts = await store.get_alert_settings(user_id)
+    return render_backup_home(
+        sub_count=subs_count,
+        group_count=len(groups),
+        path_count=len(paths),
+        temp_count=len(temps),
+        has_custom_alerts=saved_alerts is not None,
+        notice=notice,
+    )
+
+
+async def _send_backup_export(message: Any, user_id: int) -> None:
+    snapshot = await store.export_user_snapshot(user_id)
+    raw, filename = serialize_backup(snapshot)
+    if len(raw) > 50 * 1024 * 1024:
+        await message.reply_text("❌ 个人备份文件超过 50 MB（Telegram 文件上传上限），请清理部分巨型订阅后重试。", reply_markup=MAIN_KB)
+        return
+    subs = snapshot["subscriptions"]
+    total_nodes = sum(len(s.get("nodes") or []) for s in subs)
+    caption = (
+        f"💾 个人数据备份已生成\n"
+        f"分组 {len(snapshot['groups'])} ｜ 订阅 {len(subs)}（{total_nodes} 节点）｜ "
+        f"路径 {len(snapshot['path_maps'])} ｜ 临时节点 {len(snapshot['temp_nodes'])}\n"
+        "⚠️ 备份文件包含你的订阅链接与节点配置，请妥善保存在私密位置，勿发到群聊。"
+    )
+    doc = InputFile(raw, filename=filename)
+    await message.reply_document(document=doc, caption=caption)
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await deny(update):
+        return
+    chat = update.effective_chat
+    if chat is None or chat.type != "private":
+        await update.effective_message.reply_text(
+            "🔒 数据备份与恢复仅限在与 Bot 的私聊中使用，以免订阅链接与节点配置泄露到群聊。",
+            reply_markup=MAIN_KB,
+        )
+        return
+    scoped = interaction_data(update, context)
+    _close_group_panel(scoped)
+    _close_backup_panel(scoped)
+    user_id = scope_owner(update)
+    args = [str(a).strip().lower() for a in (getattr(context, "args", None) or [])]
+    if args and args[0] in ("export", "dump", "导出"):
+        await _send_backup_export(update.effective_message, user_id)
+        return
+    text, kb = await render_backup_page(user_id)
+    await update.effective_message.reply_html(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def _handle_backup_document(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw: bytes,
+    filename: str,
+    status_msg: Any,
+) -> None:
+    chat = update.effective_chat
+    scoped = interaction_data(update, context)
+    if chat is None or chat.type != "private":
+        _close_backup_panel(scoped)
+        await status_msg.edit_text(
+            "🔒 检测到 subs-bot 个人备份文件。为防止敏感信息泄露，备份恢复仅限在私聊中进行，请删除群内文件后私聊发送给 Bot。"
+        )
+        return
+    try:
+        snapshot = parse_backup_bytes(raw, max_bytes=MAX_DOCUMENT_BYTES)
+    except BackupValidationError as exc:
+        cancel_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ 取消导入", callback_data="menu:backup")]
+        ])
+        err_msg = html.escape(truncate_utf16(str(exc), 1500))
+        await status_msg.edit_text(
+            f"❌ <b>备份文件校验失败</b>\n{err_msg}\n\n请重新上传有效的 subs-bot 备份 <code>.json</code> 文件，或点击取消。",
+            parse_mode=ParseMode.HTML,
+            reply_markup=cancel_kb,
+        )
+        return
+
+    user_id = scope_owner(update)
+    if scoped.get("await") == "backup_upload":
+        scoped.pop("await", None)
+    existing_groups = await store.list_groups(user_id)
+    existing_subs = await store.list_subs_meta(user_id)
+    existing_paths = await store.list_path_maps(user_id)
+    existing_temps = await store.list_temp(user_id)
+    existing_alerts = await store.get_alert_settings(user_id)
+    preview = compute_restore_preview(
+        snapshot,
+        existing_groups=existing_groups,
+        existing_subs=existing_subs,
+        existing_paths=existing_paths,
+        existing_temps=existing_temps,
+        has_existing_alerts=existing_alerts is not None,
+    )
+    panel = BackupPanel(owner=user_id, snapshot=snapshot, filename=filename)
+    scoped["backup_panel"] = panel
+    text, kb = panel.render_preview(preview)
+    await status_msg.edit_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+async def _handle_backup_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    chat = update.effective_chat
+    if chat is None or chat.type != "private":
+        await q.answer("备份恢复仅限私聊操作。", show_alert=True)
+        return
+    uid = scope_owner(update)
+    scoped = interaction_data(update, context)
+    panel = scoped.get("backup_panel")
+    action = panel.take(uid, q.data) if isinstance(panel, BackupPanel) else None
+    if not action:
+        await q.answer("此确认按钮已失效或已处理，请重新上传备份文件。", show_alert=True)
+        return
+    await q.answer()
+    scoped.pop("backup_panel", None)
+    if action == "cancel":
+        text, kb = await render_backup_page(uid, notice="已取消本次备份恢复。")
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if action not in ("merge", "overwrite"):
+        return
+    try:
+        stats = await store.restore_user_snapshot(uid, panel.snapshot, mode=action)
+    except Exception as exc:
+        log.warning("backup restore failed for user %s: %s", uid, exc)
+        text, kb = await render_backup_page(
+            uid, notice=f"❌ 恢复失败（已自动回滚，未修改任何数据）：{html.escape(str(exc))}"
+        )
+        await _edit_or_reply_html(q, text, kb)
+        return
+    done_kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📦 订阅列表", callback_data="menu:list"),
+            InlineKeyboardButton("🩺 健康仪表盘", callback_data="menu:health"),
+        ],
+        [
+            InlineKeyboardButton("💾 备份恢复", callback_data="menu:backup"),
+            InlineKeyboardButton("🏠 主菜单", callback_data="list:home"),
+        ],
+    ])
+    await _edit_or_reply_html(q, format_restore_result(stats, mode=action), done_kb)
+
+
+async def _open_group_panel(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, batch: bool, page: int = 0
+) -> None:
+    scoped = interaction_data(update, context)
+    _close_backup_panel(scoped)
+    scoped.pop("await", None)
+    panel = GroupPanel(scope_owner(update), page=page)
+    scoped["group_panel"] = panel
+    text, kb = await _panel_view(panel, context, picker=not batch)
+    if update.callback_query:
+        await _edit_or_reply_html(update.callback_query, text, kb)
+    else:
+        await update.effective_message.reply_html(text, reply_markup=kb)
+
+
+async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await deny(update):
+        await _open_group_panel(update, context, batch=False)
+
+
+async def cmd_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await deny(update):
+        await _open_group_panel(update, context, batch=True)
+
+
+async def _panel_view(
+    panel: GroupPanel, context: ContextTypes.DEFAULT_TYPE, *, picker: bool = False,
+    picker_page: int = 0, notice: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    groups = await store.list_groups(panel.owner)
+    subs = await store.list_subs_meta(panel.owner)
+    if panel.group_id and panel.group_id not in groups:
+        picker = True
+        notice = notice or "原分组已解散，请重新选择。"
+    if picker:
+        panel.group_id = None
+        panel.selected.clear()
+        text, kb = panel.picker(groups, subs, picker_page)
+    else:
+        members = panel.members(subs)
+        panel.selected.intersection_update(s["id"] for s in members)
+        mode = _current_sort_mode(context)
+        if mode != "默认":
+            members = sort_subs(members, mode)
+        numbers = {sub["id"]: i for i, sub in enumerate(subs, 1)}
+        text, kb = panel.selection(groups, members, numbers)
+    return (f"{notice}\n\n{text}" if notice else text), kb
+
+
+async def _save_group_name(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str) -> None:
+    scoped = interaction_data(update, context)
+    old = scoped.get("group_panel")
+    uid = scope_owner(update)
+    if not old or not old.active(uid):
+        _close_group_panel(scoped)
+        await update.effective_message.reply_text("分组操作已过期，请发送 /groups。")
+        return
+    scoped.pop("await", None)
+    panel = GroupPanel(uid, group_id=old.group_id)
+    scoped["group_panel"] = panel
+    try:
+        await store.save_group(uid, name, panel.group_id)
+    except ValueError as exc:
+        groups = await store.list_groups(uid)
+        if scoped.get("group_panel") is not panel:
+            return
+        if panel.group_id and panel.group_id not in groups:
+            text, kb = await _panel_view(panel, context, picker=True, notice="分组已不存在。")
+        else:
+            scoped["await"] = "group_name"
+            text, kb = panel.name_prompt(groups.get(panel.group_id), html.escape(str(exc)) + "\n")
+    else:
+        notice = f"已{'重命名' if panel.group_id else '新建'}分组：<b>{html.escape(name)}</b>。"
+        text, kb = await _panel_view(panel, context, picker=True, notice=notice)
+    await update.effective_message.reply_html(text, reply_markup=kb)
+
+
+async def _manage_selection(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    uid = scope_owner(update)
+    scoped = interaction_data(update, context)
+    panel = scoped.get("group_panel")
+    choice = panel.take(uid, q.data) if panel else None
+    if not choice:
+        await q.answer("此按钮已失效，请使用最新面板或重新发送 /groups、/batch。", show_alert=True)
+        return
+    action, value = choice
+    if scoped.get("await") == "group_name":
+        scoped.pop("await")
+    await q.answer()
+    if scoped.get("group_panel") is not panel:
+        return
+    if action == "exit":
+        _close_group_panel(scoped)
+        text, kb = await render_list(uid, sort_mode=_current_sort_mode(context))
+    elif action == "groups":
+        text, kb = await _panel_view(panel, context, picker=True, picker_page=value or 0)
+    elif action in ("new", "rename", "ask_dissolve", "dissolve"):
+        groups = await store.list_groups(uid)
+        gid = panel.group_id
+        if action != "new" and gid not in groups:
+            text, kb = await _panel_view(panel, context, picker=True, notice="分组已不存在。")
+        elif action == "ask_dissolve":
+            text, kb = panel.confirm(
+                f"解散分组“{html.escape(groups[gid])}”？订阅不会删除，恢复回收站条目后也将归入未分组。",
+                "确认解散", "dissolve",
+            )
+        elif action == "dissolve":
+            done = await store.dissolve_group(uid, gid)
+            text, kb = await _panel_view(panel, context, picker=True, notice="已解散分组。" if done else "分组已不存在。")
+        else:
+            if scoped.get("group_panel") is not panel:
+                return
+            scoped["await"] = "group_name"
+            text, kb = panel.name_prompt(groups.get(gid))
+    else:
+        if action == "open":
+            panel.group_id = value
+            panel.page = 0
+        elif action == "toggle":
+            panel.selected.symmetric_difference_update((value,))
+        elif action == "mark":
+            # 使用点击时看到的那一页，不能因并发增删而勾选另一页的订阅。
+            panel.selected.update(panel.visible)
+        elif action == "clear":
+            panel.selected.clear()
+        elif action == "page":
+            panel.page = value
+        if action in ("open", "toggle", "mark", "clear", "page", "back"):
+            text, kb = await _panel_view(panel, context)
+        else:
+            text, kb = await _apply_selection(panel, action, value, context, q)
+    if action == "exit" or scoped.get("group_panel") is panel:
+        await _edit_or_reply_html(q, text, kb)
+
+
+async def _apply_selection(
+    panel: GroupPanel, action: str, value: int | None, context: ContextTypes.DEFAULT_TYPE, q: Any
+) -> tuple[str, InlineKeyboardMarkup]:
+    uid = panel.owner
+    subs = await store.list_subs_meta(uid)
+    chosen = [s for s in panel.members(subs) if s["id"] in panel.selected]
+    if not chosen or len(chosen) != len(panel.selected):
+        return await _panel_view(panel, context, notice="所选订阅有变动，本次未执行，请核对后重试。")
+    if action == "targets":
+        return panel.picker(await store.list_groups(uid), subs, value or 0, moving=True)
+    if action == "ask_delete":
+        names = "\n".join("• " + html.escape(truncate_utf16(s["name"], 40)) for s in chosen[:8])
+        extra = f"\n另有 {len(chosen) - 8} 条" if len(chosen) > 8 else ""
+        return panel.confirm(
+            f"确认将所选 <b>{len(chosen)}</b> 条订阅移入回收站？30 天内可恢复。\n\n{names}{extra}",
+            "确认删除", "delete",
+        )
+    if action == "delete":
+        count = await store.delete_subs(uid, panel.selected, source_group=panel.group_id)
+        panel.selected.clear()
+        notice = f"已移入回收站 {count} 条，30 天内可恢复。"
+    elif action == "move":
+        try:
+            moved = await store.move_subs(uid, panel.selected, value or None, source_group=panel.group_id)
+        except ValueError as exc:
+            notice = html.escape(str(exc))
+        else:
+            panel.selected.clear()
+            notice = f"已移动 {moved} 条，未变更 {len(chosen) - moved} 条。"
+    elif action == "refresh":
+        remote = [s for s in chosen if not s["url"].startswith("uploaded://")]
+        if remote:
+            with suppress(TelegramError):
+                await q.edit_message_text(f"正在刷新 {len(remote)} 条订阅，请稍候…")
+        failed = await _refresh_subset(uid, remote)
+        panel.selected = failed
+        notice = f"刷新成功 {len(remote) - len(failed)} 条，失败 {len(failed)} 条，跳过本地文件 {len(chosen) - len(remote)} 条。"
+        if failed:
+            notice += "仅保留失败项勾选，可直接重试。"
+    elif action == "export":
+        exported = await _export_subset(uid, [s["id"] for s in chosen])
+        if exported is None:
+            notice = "所选订阅暂无可导出节点，请先刷新或重新上传。"
+        else:
+            text, kb = exported
+            try:
+                await context.bot.send_message(
+                    chat_id=uid, text=text, reply_markup=kb, parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except Forbidden:
+                notice = "无法发送私聊消息，请先私聊机器人发送 /start，再重试导出。"
+            except TelegramError:
+                notice = "导出链接未能发送到私聊，请稍后重试。"
+            else:
+                notice = f"已将所选 {len(chosen)} 条订阅的导出链接发送到私聊。"
+    else:
+        raise ValueError(f"Unknown selection action: {action}")
+    return await _panel_view(panel, context, notice=notice)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user is None:
         return
@@ -2432,9 +2935,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # ── 交互状态机 ─────────────────────────────────
     scoped = interaction_data(update, context)
     state = scoped.get("await")
+    name_panel = scoped.get("group_panel") if state == "group_name" else None
     # ReplyKeyboard 菜单按钮优先级最高：点击菜单时取消正在等待的输入。
     menu_texts = {
         "📦 订阅列表", "📋 订阅列表", "订阅列表", "🔍 搜索订阅", "搜索订阅",
+        "🩺 健康仪表盘", "健康仪表盘", "🔔 提醒设置", "提醒设置", "💾 备份恢复", "备份恢复",
         "⏳ 临期列表", "🟠 临期列表",
         "临期列表", "🔗 短链", "短链", "📦 导出", "📤 导出链接", "导出", "导出链接",
         "🔄 更新所有", "更新所有", "🔢 重置编号", "重置编号", "♻️ 撤销删除", "撤销删除",
@@ -2451,6 +2956,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         reply = update.effective_message.reply_to_message
         if reply and reply.from_user and reply.from_user.id == context.bot.id:
             addressed = True
+        if state == "group_name" and not addressed and text not in menu_texts:
+            if name_panel and name_panel.active(user_id):
+                return
+            _close_group_panel(scoped)
+            state = None
+        if state in ("alert_expire_days", "alert_traffic_gb") and not addressed and text not in menu_texts:
+            return
         if not state and not addressed and text not in menu_texts and not group_input(text):
             return
     if await deny(update):
@@ -2465,10 +2977,52 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await update.effective_message.reply_text("已取消当前操作。", reply_markup=MAIN_KB)
             return
 
+    if state == "group_name":
+        if scoped.get("await") == state and scoped.get("group_panel") is name_panel:
+            await _save_group_name(update, context, text)
+        return
+
+    if state == "alert_expire_days":
+        days = parse_custom_expire_days(text)
+        if days is None:
+            await update.effective_message.reply_text(
+                "❌ 请输入 1–365 之间的整数天数（输入 取消 可退出）。",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消", callback_data="alerts:open")]]),
+            )
+            return
+        scoped.pop("await", None)
+        await store.save_alert_settings(user_id, expire_days=days)
+        panel_text, panel_kb = await render_alerts_page(user_id, notice=f"✅ 临期提醒天数已设为 <b>{days} 天</b>。")
+        await update.effective_message.reply_html(panel_text, reply_markup=panel_kb, disable_web_page_preview=True)
+        return
+
+    if state == "alert_traffic_gb":
+        gb = parse_custom_traffic_gb(text)
+        if gb is None:
+            await update.effective_message.reply_text(
+                "❌ 请输入 0–500 之间的数字（单位 GB，输入 0 或 关闭 可停用低流量提醒；输入 取消 可退出）。",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消", callback_data="alerts:open")]]),
+            )
+            return
+        scoped.pop("await", None)
+        await store.save_alert_settings(user_id, traffic_gb=gb)
+        msg = "已关闭低流量提醒。" if gb <= 0 else f"低流量提醒阈值已设为 <b>≤ {gb:g} GB</b>。"
+        panel_text, panel_kb = await render_alerts_page(user_id, notice=f"✅ {msg}")
+        await update.effective_message.reply_html(panel_text, reply_markup=panel_kb, disable_web_page_preview=True)
+        return
+
+    if state == "backup_upload":
+        await update.effective_message.reply_text(
+            "📥 请直接上传 subs-bot 导出的备份 <code>.json</code> 文件，或发送 取消 退出。",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消导入", callback_data="menu:backup")]]),
+        )
+        return
+
     # ── 订阅重命名状态机 ─────────────────────────
     if state == "sub_rename":
         sub_id = scoped.pop("rename_sub_id", None)
-        page = scoped.pop("rename_page", 0)
+        page, expire_days = scoped.pop("rename_page", (0, None))
         scoped.pop("await", None)
         new_name = text.strip()
         if not new_name or len(new_name) > 64:
@@ -2482,7 +3036,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
             f"✅ 订阅名称已更新为：<b>{html.escape(new_name)}</b>\n\n" + detail_text(updated, idx),
-            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated))),
+            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated)), expire_days=expire_days),
             disable_web_page_preview=True,
         )
         return
@@ -2490,7 +3044,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # ── 订阅更换链接状态机 ─────────────────────────
     if state == "sub_editurl":
         sub_id = scoped.pop("editurl_sub_id", None)
-        page = scoped.pop("editurl_page", 0)
+        page, expire_days = scoped.pop("editurl_page", (0, None))
         scoped.pop("await", None)
         new_url = clean_url_token(text.strip())
         if not is_valid_http_url(new_url):
@@ -2505,7 +3059,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         idx = next((i for i, s in enumerate(subs, 1) if int(s["id"]) == sub_id), sub_id)
         await update.effective_message.reply_html(
             f"✅ <b>订阅链接已更换并完成刷新</b>（原专属短链与 Token 保持不变）\n\n" + detail_text(updated, idx),
-            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated))),
+            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated)), expire_days=expire_days),
             disable_web_page_preview=True,
         )
         return
@@ -2596,6 +3150,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return await cmd_list(update, context)
     if text in ("🔍 搜索订阅", "搜索订阅"):
         return await cmd_search(update, context)
+    if text in ("🩺 健康仪表盘", "健康仪表盘"):
+        return await cmd_health(update, context)
+    if text in ("🔔 提醒设置", "提醒设置"):
+        return await cmd_alerts(update, context)
+    if text in ("💾 备份恢复", "备份恢复"):
+        return await cmd_backup(update, context)
     if text in ("⏳ 临期列表", "🟠 临期列表", "临期列表"):
         return await cmd_expire(update, context)
     if text in ("🔗 短链", "短链"):
@@ -2788,6 +3348,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     document = message.document
     filename = (document.file_name or "upload.txt").strip() or "upload.txt"
     suffix = _document_suffix(filename)
+    scoped = interaction_data(update, context)
+    awaiting_backup = scoped.get("await") == "backup_upload"
+    if awaiting_backup and suffix != ".json":
+        await message.reply_text(
+            "❌ 备份恢复仅支持 subs-bot 导出的 .json 文件。请重新上传，或发送 取消 退出。",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消导入", callback_data="menu:backup")]]),
+        )
+        return
     if suffix not in ALLOWED_DOCUMENT_SUFFIXES:
         await message.reply_text("不支持的文件类型。请上传 .txt、.log、.yaml、.yml 或 .json 文件。", reply_markup=MAIN_KB)
         return
@@ -2801,10 +3369,20 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if len(raw) > MAX_DOCUMENT_BYTES:
             await status.edit_text("文件过大，下载后超过大小限制。")
             return
-        text = decode_subscription_bytes(raw)
     except Exception:
         log.exception("document download failed")
         await status.edit_text("文件读取失败，请稍后重试。")
+        return
+
+    if awaiting_backup or (suffix == ".json" and is_backup_payload(raw)):
+        await _handle_backup_document(update, context, raw, filename, status)
+        return
+
+    try:
+        text = decode_subscription_bytes(raw)
+    except Exception:
+        log.exception("document decode failed")
+        await status.edit_text("文件解码失败，请检查文件编码后重试。")
         return
 
     user_id = scope_owner(update)
@@ -2974,13 +3552,192 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await q.answer("这是其他成员的菜单，请自己发送 /list 打开。", show_alert=True)
         return
 
+    if data.startswith("manage:"):
+        await _manage_selection(update, context)
+        return
+
+    if data.startswith("backup:confirm:"):
+        await _handle_backup_confirm(update, context)
+        return
+
+    if data in ("menu:backup", "backup:export", "backup:import"):
+        chat = update.effective_chat
+        if chat is None or chat.type != "private":
+            await q.answer("数据备份与恢复仅限在私聊中使用，以免泄露订阅链接。", show_alert=True)
+            return
+
+    expire_days = None
+    if data.startswith("sub:") and ":expire:" in data:
+        data, _, raw_days = data.partition(":expire:")
+        expire_days = _parse_expire_days(raw_days)
+        if expire_days is None:
+            await q.answer("临期筛选无效，请重新发送 /expire。", show_alert=True)
+            return
+
     await q.answer()
     if data == "noop":
         return
+    if not data.startswith(("backup:", "alerts:", "menu:backup", "menu:alerts")):
+        _close_backup_panel(interaction_data(update, context))
+    if data in ("menu:batch", "menu:groups") or data.startswith("batch:open:"):
+        raw_page = data.rsplit(":", 1)[-1]
+        page = int(raw_page) if is_ascii_digits(raw_page) else 0
+        await _open_group_panel(update, context, batch=data != "menu:groups", page=page)
+        return
+    if data in ("list:home", "menu:cancel", "menu:list"):
+        scoped_clear = interaction_data(update, context)
+        _close_group_panel(scoped_clear)
+        _close_backup_panel(scoped_clear)
     if data in ("list:home", "menu:cancel"):
         interaction_data(update, context).pop("await", None)
         user_name = getattr(update.effective_user, "first_name", None) or "用户"
         await _edit_or_reply_html(q, render_home_text(user_name), HOME_INLINE_KB)
+        return
+    if data in ("menu:health", "health:refresh"):
+        text, kb = await render_health_page(user_id)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "health:retry_failed":
+        subs = await store.list_subs_meta(user_id)
+        failed_remote = [
+            s for s in subs
+            if s.get("last_error") and not str(s.get("url") or "").startswith("uploaded://")
+        ]
+        if not failed_remote:
+            text, kb = await render_health_page(user_id, banner="✅ 当前没有需要重试的异常订阅。")
+            await _edit_or_reply_html(q, text, kb)
+            return
+        with suppress(Exception):
+            await q.edit_message_text(f"🔄 正在并发重试 {len(failed_remote)} 条异常订阅，请稍候…")
+        still_failed = await _refresh_subset(user_id, failed_remote)
+        recovered = len(failed_remote) - len(still_failed)
+        banner = f"🔄 <b>异常重试完成</b>：恢复 <b>{recovered}</b> 条 ｜ 仍失败 <b>{len(still_failed)}</b> 条"
+        text, kb = await render_health_page(user_id, banner=banner)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data in ("menu:alerts", "alerts:open"):
+        scoped = interaction_data(update, context)
+        _close_backup_panel(scoped)
+        if scoped.get("await") in ("alert_expire_days", "alert_traffic_gb"):
+            scoped.pop("await", None)
+        text, kb = await render_alerts_page(user_id)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "alerts:toggle_enabled":
+        cur_cfg = await _effective_alert_config(user_id)
+        new_enabled = not cur_cfg.enabled
+        await store.save_alert_settings(user_id, enabled=new_enabled)
+        notice = "🔔 已开启主动巡检提醒。" if new_enabled else "🔕 已静音，暂停主动巡检推送。"
+        text, kb = await render_alerts_page(user_id, notice=notice)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "alerts:toggle_failed":
+        cur_cfg = await _effective_alert_config(user_id)
+        new_fail = not cur_cfg.notify_failed
+        await store.save_alert_settings(user_id, notify_failed=new_fail)
+        notice = "⚠️ 已开启刷新失败提醒。" if new_fail else "✅ 已关闭刷新失败提醒。"
+        text, kb = await render_alerts_page(user_id, notice=notice)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data.startswith("alerts:exp:"):
+        days = parse_custom_expire_days(data.split(":")[-1])
+        if days is not None:
+            await store.save_alert_settings(user_id, expire_days=days)
+            text, kb = await render_alerts_page(user_id, notice=f"✅ 临期提醒天数已设为 <b>{days} 天</b>。")
+            await _edit_or_reply_html(q, text, kb)
+        return
+    if data.startswith("alerts:trf:"):
+        gb = parse_custom_traffic_gb(data.split(":")[-1])
+        if gb is not None:
+            await store.save_alert_settings(user_id, traffic_gb=gb)
+            notice = "✅ 已关闭低流量提醒。" if gb <= 0 else f"✅ 低流量提醒阈值已设为 <b>≤ {gb:g} GB</b>。"
+            text, kb = await render_alerts_page(user_id, notice=notice)
+            await _edit_or_reply_html(q, text, kb)
+        return
+    if data.startswith("alerts:cd:"):
+        raw_h = data.split(":")[-1]
+        if is_ascii_digits(raw_h) and 1 <= int(raw_h) <= 168:
+            hours = int(raw_h)
+            await store.save_alert_settings(user_id, cooldown_hours=hours)
+            text, kb = await render_alerts_page(user_id, notice=f"✅ 提醒冷却间隔已设为 <b>{hours} 小时</b>。")
+            await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "alerts:ask_exp":
+        interaction_data(update, context)["await"] = "alert_expire_days"
+        await _edit_or_reply_html(
+            q,
+            "✏️ <b>自定义临期提醒天数</b>\n请发送 <b>1–365</b> 之间的整数（如 <code>10</code>）。\n<i>群聊请回复此消息或 @机器人；发送 取消 可退出。</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消", callback_data="alerts:open")]]),
+        )
+        return
+    if data == "alerts:ask_trf":
+        interaction_data(update, context)["await"] = "alert_traffic_gb"
+        await _edit_or_reply_html(
+            q,
+            "✏️ <b>自定义低流量提醒阈值</b>\n请发送 <b>0–500</b> 之间的数字（单位 GB，如 <code>15</code> 或 <code>2.5</code>，输入 <code>0</code> 关闭）。\n<i>群聊请回复此消息或 @机器人；发送 取消 可退出。</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消", callback_data="alerts:open")]]),
+        )
+        return
+    if data == "alerts:reset":
+        await store.reset_alert_settings(user_id)
+        text, kb = await render_alerts_page(user_id, notice="↩️ 已恢复为服务端默认提醒配置。")
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "alerts:preview":
+        cfg, items = await preview_user_alerts(user_id)
+        if not cfg.enabled:
+            body = "🔍 <b>巡检试跑结果</b>\n当前提醒处于 <b>🔕 已静音</b> 状态，后台巡检不会推送消息。"
+        elif not items:
+            body = (
+                "🔍 <b>巡检试跑结果</b>\n"
+                f"按当前规则（临期 ≤{cfg.expire_days}天 ｜ 低流量 "
+                f"{'关闭' if cfg.traffic_gb <= 0 else f'≤{cfg.traffic_gb:g}GB'} ｜ "
+                f"失败提醒 {'开' if cfg.notify_failed else '关'}），<b>当前没有触发告警的订阅</b>。"
+            )
+        else:
+            header = f"🔍 <b>巡检试跑结果（命中 {len(items)} 项，不影响冷却计时）</b>\n"
+            lines = [header]
+            used_len = _utf16_len(header)
+            shown = 0
+            for alert_html, in_cd in items:
+                tag = " <i>[冷却中]</i>" if in_cd else " <i>[待推送]</i>"
+                line = f"• {alert_html}{tag}"
+                cost = _utf16_len(line) + 1
+                if shown > 0 and used_len + cost > TG_SAFE_BODY - 120:
+                    break
+                lines.append(line)
+                used_len += cost
+                shown += 1
+            if len(items) > shown:
+                lines.append(f"\n<i>…其余 {len(items) - shown} 项已省略</i>")
+            body = "\n".join(lines)
+        preview_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔔 返回提醒设置", callback_data="alerts:open"),
+                InlineKeyboardButton("🩺 健康仪表盘", callback_data="menu:health"),
+            ]
+        ])
+        await _edit_or_reply_html(q, body, preview_kb)
+        return
+    if data == "menu:backup":
+        scoped = interaction_data(update, context)
+        _close_backup_panel(scoped)
+        text, kb = await render_backup_page(user_id)
+        await _edit_or_reply_html(q, text, kb)
+        return
+    if data == "backup:export":
+        await _send_backup_export(q.message, user_id)
+        return
+    if data == "backup:import":
+        scoped = interaction_data(update, context)
+        scoped.pop("backup_panel", None)
+        scoped["await"] = "backup_upload"
+        await _edit_or_reply_html(
+            q,
+            "📥 <b>导入个人备份</b>\n请直接发送此前由本 Bot 导出的 <code>subs-backup-*.json</code> 文件。\n"
+            "<i>解析后将先展示差异预览，确认后才会写入数据库。</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ 取消导入", callback_data="menu:backup")]]),
+        )
         return
     if data == "menu:list":
         text, kb = await render_list(user_id, 0, sort_mode=_current_sort_mode(context))
@@ -3082,21 +3839,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         with suppress(Exception):
             await q.edit_message_text(f"🔄 正在刷新命中的 {len(hits)} 条订阅，请稍候…")
-        sem = asyncio.Semaphore(max(1, UPDATE_CONCURRENCY))
-
-        async def _refresh_hit(sub_row: dict[str, Any]) -> dict[str, Any]:
-            try:
-                async with sem:
-                    return await refresh_sub(user_id, sub_row, rename=False, meta_only=True)
-            except Exception as exc:
-                log.warning("search refresh failed for #%s: %s", sub_row.get("id"), exc)
-                return {**sub_row, "last_error": str(exc)}
-
-        refreshed = await asyncio.gather(*(_refresh_hit(sub) for _, sub, _ in hits))
-        ok_cnt = sum(1 for item in refreshed if not item.get("last_error"))
-        fail_cnt = len(refreshed) - ok_cnt
+        fail_cnt = len(await _refresh_subset(user_id, [sub for _, sub, _ in hits]))
+        ok_cnt = len(hits) - fail_cnt
         banner = (
-            f"🔄 <b>已刷新命中的 {len(refreshed)} 条订阅</b>"
+            f"🔄 <b>已刷新命中的 {len(hits)} 条订阅</b>"
             f"（✅ 成功 {ok_cnt} ｜ ❌ 失败 {fail_cnt}）"
         )
         text, kb = await render_search_page(
@@ -3260,7 +4006,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await q.edit_message_text(
             detail_text(sub, idx),
             parse_mode=ParseMode.HTML,
-            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(sub))),
+            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(sub)), expire_days=expire_days),
             disable_web_page_preview=True,
         )
         return
@@ -3437,19 +4183,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 tail = f"\n<i>（另有 {omitted} 条未展示，可点「导出全部节点文件」获取）</i>" if omitted > 0 else ""
                 lines.append(f"{header}{chr(10).join(picked)}{footer}{tail}")
 
+        suffix = _expiry_suffix(expire_days)
         nav_row: list[InlineKeyboardButton] = []
         if node_page > 0:
-            nav_row.append(InlineKeyboardButton("⬅️ 上页", callback_data=f"sub:vn:{sub_id}:{list_page}:{node_page - 1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ 上页", callback_data=f"sub:vn:{sub_id}:{list_page}:{node_page - 1}{suffix}"))
         nav_row.append(InlineKeyboardButton(f"📄 {node_page + 1}/{total_pages}", callback_data="noop"))
         if node_page + 1 < total_pages:
-            nav_row.append(InlineKeyboardButton("下页 ➡️", callback_data=f"sub:vn:{sub_id}:{list_page}:{node_page + 1}"))
+            nav_row.append(InlineKeyboardButton("下页 ➡️", callback_data=f"sub:vn:{sub_id}:{list_page}:{node_page + 1}{suffix}"))
 
         kb_rows = []
         if total_pages > 1:
             kb_rows.append(nav_row)
         kb_rows.append([
             InlineKeyboardButton("📦 导出全部节点文件", callback_data=f"sub:nodes:{sub_id}"),
-            InlineKeyboardButton("⬅️ 返回订阅详情", callback_data=f"sub:open:{sub_id}:{list_page}"),
+            InlineKeyboardButton("⬅️ 返回订阅详情", callback_data=f"sub:open:{sub_id}:{list_page}{suffix}"),
         ])
 
         await q.edit_message_text(
@@ -3460,10 +4207,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    if data.startswith("sub:back:"):
-        page = int(data.split(":")[-1])
-        text, kb = await render_list(user_id, page, sort_mode=_current_sort_mode(context))
-        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+    if data.startswith(("sub:back:", "sub:del:")):
+        parts = data.split(":")
+        prefix = ""
+        if parts[1] == "del":
+            page = int(parts[3]) if len(parts) > 3 else 0
+            ok = await store.delete_sub(user_id, int(parts[2]))
+            prefix = "✅ 已删除\n\n" if ok else "❌ 删除失败\n\n"
+        else:
+            page = int(parts[2])
+        if expire_days is not None:
+            text, kb = await render_expire_page(user_id, page, days=expire_days)
+        else:
+            text, kb = await render_list(user_id, page, sort_mode=_current_sort_mode(context))
+        await _edit_or_reply_html(q, prefix + text, kb)
         return
     if data.startswith("sub:fmt:"):
         parts = data.split(":")
@@ -3507,7 +4264,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await q.edit_message_text(
             detail_text(sub, idx),
             parse_mode=ParseMode.HTML,
-            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(sub))),
+            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(sub)), expire_days=expire_days),
             disable_web_page_preview=True,
         )
         return
@@ -3522,7 +4279,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         scoped = interaction_data(update, context)
         scoped["await"] = "sub_rename"
         scoped["rename_sub_id"] = sub_id
-        scoped["rename_page"] = page
+        scoped["rename_page"] = (page, expire_days)
         await q.message.reply_text(
             f"✏️ 请发送订阅「<b>{html.escape(sub['name'])}</b>」的新名称：\n<i>（输入 取消 可退出）</i>",
             parse_mode=ParseMode.HTML,
@@ -3540,7 +4297,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         scoped = interaction_data(update, context)
         scoped["await"] = "sub_editurl"
         scoped["editurl_sub_id"] = sub_id
-        scoped["editurl_page"] = page
+        scoped["editurl_page"] = (page, expire_days)
         await q.message.reply_text(
             f"🔗 请发送订阅「<b>{html.escape(sub['name'])}</b>」的新订阅链接（http/https）：\n"
             "<i>（将保留该订阅的本地专属短链与 Token 不变，输入 取消 可退出）</i>",
@@ -3564,7 +4321,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"新 Clash 订阅地址：<code>{html.escape(new_clash)}</code>\n\n"
             + detail_text(updated, idx),
             parse_mode=ParseMode.HTML,
-            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated))),
+            reply_markup=detail_keyboard(sub_id, page, len(nodes_of(updated)), expire_days=expire_days),
             disable_web_page_preview=True,
         )
         return
@@ -3576,25 +4333,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not sub:
             await q.edit_message_text("订阅不存在")
             return
+        suffix = _expiry_suffix(expire_days)
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("✅ 确认删除", callback_data=f"sub:del:{sub_id}:{page}"),
-                InlineKeyboardButton("❌ 取消", callback_data=f"sub:back:{page}"),
+                InlineKeyboardButton("✅ 确认删除", callback_data=f"sub:del:{sub_id}:{page}{suffix}"),
+                InlineKeyboardButton("❌ 取消", callback_data=f"sub:back:{page}{suffix}"),
             ]
         ])
         await q.edit_message_text(
             f"确认删除订阅「{html.escape(sub['name'])}」？\n删除后 30 天内可在回收站恢复。",
             reply_markup=keyboard,
         )
-        return
-    if data.startswith("sub:del:"):
-        parts = data.split(":")
-        sub_id = int(parts[2])
-        page = int(parts[3]) if len(parts) > 3 else 0
-        ok = await store.delete_sub(user_id, sub_id)
-        text, kb = await render_list(user_id, page, sort_mode=_current_sort_mode(context))
-        prefix = "✅ 已删除\n\n" if ok else "❌ 删除失败\n\n"
-        await q.edit_message_text(prefix + text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
         return
     if data.startswith("sub:short:"):
         sub_id = int(data.split(":")[-1])
@@ -3656,20 +4405,17 @@ async def mapped_nodes_for_user(
     user_id: int, sub_ids: list[int] | None = None, *, dedup: bool = True
 ) -> list[dict[str, Any]]:
     maps = {m["node_name"]: m["remark"] for m in await store.list_path_maps(user_id)}
+    nodes: list[dict[str, Any]] = []
     if sub_ids is None:
-        subs = await store.list_subs(user_id)
+        for sub in await store.list_subs(user_id):
+            nodes.extend(apply_path_maps(nodes_of(sub), maps))
+        temp_nodes = [_temp_row_to_node(t) for t in await store.list_temp(user_id)]
+        nodes.extend(apply_path_maps(temp_nodes, maps))
     else:
-        subs = []
         for sub_id in sub_ids:
             sub = await store.get_sub(user_id, sub_id)
             if sub is not None:
-                subs.append(sub)
-    nodes: list[dict[str, Any]] = []
-    for sub in subs:
-        nodes.extend(apply_path_maps(nodes_of(sub), maps))
-    if sub_ids is None:
-        temp_nodes = [_temp_row_to_node(t) for t in await store.list_temp(user_id)]
-        nodes.extend(apply_path_maps(temp_nodes, maps))
+                nodes.extend(apply_path_maps(nodes_of(sub), maps))
     return deduplicate_nodes(nodes) if dedup else nodes
 
 
@@ -4085,7 +4831,12 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "🏠 打开主菜单"),
     BotCommand("list", "📦 查看订阅列表"),
-    BotCommand("expire", "🟠 查看临期订阅"),
+    BotCommand("groups", "管理个人订阅分组"),
+    BotCommand("batch", "多选刷新、导出、移动或删除订阅"),
+    BotCommand("health", "🩺 查看订阅健康仪表盘"),
+    BotCommand("alerts", "🔔 配置个人巡检提醒"),
+    BotCommand("backup", "💾 备份与恢复个人数据（仅私聊）"),
+    BotCommand("expire", "🟠 查看临期订阅（如 /expire 7）"),
     BotCommand("export", "📤 聚合导出全部节点"),
     BotCommand("temp", "🧪 管理临时节点"),
     BotCommand("recycle", "♻️ 查看回收站"),
@@ -4118,6 +4869,11 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("auth", cmd_auth))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CommandHandler("groups", cmd_groups))
+    app.add_handler(CommandHandler("batch", cmd_batch))
+    app.add_handler(CommandHandler("health", cmd_health))
+    app.add_handler(CommandHandler("alerts", cmd_alerts))
+    app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("expire", cmd_expire))
     app.add_handler(CommandHandler("export", cmd_export))
     app.add_handler(CommandHandler("short", cmd_short))
@@ -4138,49 +4894,93 @@ def build_app() -> Application:
     return app
 
 
-async def check_and_notify_alerts(
-    bot: Any,
+async def _collect_user_alerts(
     user_id: int,
     subs: list[dict[str, Any]] | None = None,
     *,
-    cooldown_seconds: int = 86400,
-) -> list[str]:
-    """检查用户订阅的临期与低流量状态，24h 内同一订阅同一告警只推送一次。
-
-    冷却时间只在对应分片发送成功后写入；发送失败或未提供 bot 时不写冷却，
-    下次巡检会重新尝试，避免 Telegram 瞬时失败导致告警丢失。
-    """
+    cooldown_seconds: int | None = None,
+) -> tuple[EffectiveAlertConfig, list[tuple[str, str, bool]]]:
+    """按用户个性化配置（或服务端默认值）收集告警列表：[(html_text, meta_key, in_cooldown)]。"""
+    cfg = await _effective_alert_config(user_id)
+    if not cfg.enabled:
+        return cfg, []
     if subs is None:
         subs = await store.list_subs_meta(user_id)
     now = int(time.time())
-    pending: list[tuple[str, str]] = []
-    expire_threshold = max(1, int(config.ALERT_EXPIRE_DAYS)) * 86400
-    traffic_threshold = float(max(1, int(config.ALERT_TRAFFIC_GB)))
+    effective_cd = cfg.cooldown_seconds if cooldown_seconds is None else int(cooldown_seconds)
+    items: list[tuple[str, str, bool]] = []
 
     for sub in subs:
         sub_id = int(sub["id"])
         name = html.escape(str(sub.get("name") or "未命名"))
         exp = sub.get("expire_at")
-        if exp is not None and 0 < int(exp) - now <= expire_threshold:
+        if _expires_within(exp, now, cfg.expire_days) and exp != now:
             key = f"alert_exp:{user_id}:{sub_id}"
             last_sent = int(await store.get_meta(key) or "0")
-            if now - last_sent >= cooldown_seconds:
-                days_left = max(0, (int(exp) - now) // 86400)
-                hours_left = max(0, ((int(exp) - now) % 86400) // 3600)
-                pending.append((f"⏳ <b>{name}</b> 即将到期（剩余 {days_left}天{hours_left}小时）", key))
+            in_cd = (now - last_sent) < effective_cd
+            items.append((f"⏳ <b>{name}</b> 即将到期（剩余 {remain_text(exp, now=now)}）", key, in_cd))
 
         remain = remain_traffic_gb(sub)
         total = sub.get("traffic_total")
-        if total is not None and float(total) > 0 and remain is not None and 0 < remain <= traffic_threshold:
+        if (
+            cfg.traffic_gb > 0
+            and total is not None
+            and float(total) > 0
+            and remain is not None
+            and 0 < remain <= cfg.traffic_gb
+        ):
             key = f"alert_trf:{user_id}:{sub_id}"
             last_sent = int(await store.get_meta(key) or "0")
-            if now - last_sent >= cooldown_seconds:
-                pending.append((f"📉 <b>{name}</b> 剩余流量不足（仅剩 {remain:.2f} GB）", key))
+            in_cd = (now - last_sent) < effective_cd
+            items.append((f"📉 <b>{name}</b> 剩余流量不足（仅剩 {remain:.2f} GB）", key, in_cd))
 
+        if cfg.notify_failed and sub.get("last_error") and not str(sub.get("url") or "").startswith("uploaded://"):
+            key = f"alert_err:{user_id}:{sub_id}"
+            last_sent = int(await store.get_meta(key) or "0")
+            in_cd = (now - last_sent) < effective_cd
+            err_short = html.escape(truncate_utf16(str(sub["last_error"]), 80))
+            items.append((f"⚠️ <b>{name}</b> 刷新失败（{err_short}）", key, in_cd))
+
+    return cfg, items
+
+
+async def preview_user_alerts(
+    user_id: int,
+    subs: list[dict[str, Any]] | None = None,
+) -> tuple[EffectiveAlertConfig, list[tuple[str, bool]]]:
+    """只读试跑提醒检查，返回 (生效配置, [(告警HTML, 是否处于冷却期)])，不推送也不修改冷却。"""
+    cfg, items = await _collect_user_alerts(user_id, subs)
+    return cfg, [(text, in_cd) for text, _key, in_cd in items]
+
+
+async def check_and_notify_alerts(
+    bot: Any,
+    user_id: int,
+    subs: list[dict[str, Any]] | None = None,
+    *,
+    cooldown_seconds: int | None = None,
+) -> list[str]:
+    """检查用户订阅的临期、低流量与刷新异常状态，按冷却周期去重推送。
+
+    优先使用用户的个性化提醒设置；未自定义时沿用服务端全局默认值与 24h 冷却。
+    冷却时间只在对应分片发送成功后写入；发送失败或未提供 bot 时不写冷却，
+    下次巡检会重新尝试，避免 Telegram 瞬时失败导致告警丢失。
+    """
+    cfg, all_items = await _collect_user_alerts(user_id, subs, cooldown_seconds=cooldown_seconds)
+    pending: list[tuple[str, str]] = [(text, key) for text, key, in_cd in all_items if not in_cd]
     alerts = [text for text, _key in pending]
     if pending and bot is not None:
         header = "🔔 <b>订阅巡检提醒</b>\n\n"
-        footer = "\n\n<i>发送 /list 或 /expire 查看详情。</i>"
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(f"{cfg.expire_days} 天内到期", callback_data=f"sub:back:0{_expiry_suffix(cfg.expire_days)}"),
+                InlineKeyboardButton("订阅列表", callback_data="menu:list"),
+            ],
+            [
+                InlineKeyboardButton("🩺 健康仪表盘", callback_data="menu:health"),
+                InlineKeyboardButton("🔔 提醒设置", callback_data="alerts:open"),
+            ],
+        ])
         # 订阅很多时单条提醒可能超过 4096 字符；按预算分片，
         # 每个分片发送成功后才记录该分片内告警的冷却时间。
         chunks: list[list[tuple[str, str]]] = [[]]
@@ -4194,12 +4994,13 @@ async def check_and_notify_alerts(
             chunks[-1].append(item)
             used += cost
         for part in chunks:
-            text = header + "\n".join(f"• {alert}" for alert, _key in part) + footer
+            text = header + "\n".join(f"• {alert}" for alert, _key in part)
             try:
                 await bot.send_message(
                     chat_id=user_id,
                     text=text,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
                     disable_web_page_preview=True,
                 )
             except Exception as exc:
